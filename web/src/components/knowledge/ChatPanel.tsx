@@ -29,6 +29,19 @@ function useTextHash(text: string): string | null {
   return state && state.text === text ? state.hash : null
 }
 
+function ProposalDiagnostics({ diagnostics }: { diagnostics: ChatProposal['diagnostics'] }) {
+  if (diagnostics.length === 0) return null
+  return (
+    <ul className="space-y-0.5 text-xs" aria-label="提案の診断">
+      {diagnostics.map((d, i) => (
+        <li key={i} className={cn(d.severity === 'error' ? 'text-bad' : 'text-ink-2')}>
+          <span className="font-mono">{d.code}</span> {d.message}
+        </li>
+      ))}
+    </ul>
+  )
+}
+
 function ProposalView({
   proposal,
   currentHash,
@@ -65,15 +78,7 @@ function ProposalView({
           ? 'この提案の後に編集欄が変わりました。今の本文で、もう一度頼んでください。'
           : '反映しても編集欄が変わるだけです。保存と承認はあなたが行います。'}
       </p>
-      {proposal.diagnostics.length > 0 && (
-        <ul className="space-y-0.5 text-xs" aria-label="提案の診断">
-          {proposal.diagnostics.map((d, i) => (
-            <li key={i} className={cn(d.severity === 'error' ? 'text-bad' : 'text-ink-2')}>
-              <span className="font-mono">{d.code}</span> {d.message}
-            </li>
-          ))}
-        </ul>
-      )}
+      <ProposalDiagnostics diagnostics={proposal.diagnostics} />
       {showDiff && <DiffView label="提案の差分" before={beforeText(proposal.raw_proposal)} after={afterText(proposal.raw_proposal)} />}
     </div>
   )
@@ -117,15 +122,7 @@ function ProposalLine({
         )}
         {stale && !applied && <span className="text-ink-3">編集欄が変わったため古い提案です</span>}
       </div>
-      {proposal.diagnostics.length > 0 && (
-        <ul className="space-y-0.5 text-xs" aria-label="提案の診断">
-          {proposal.diagnostics.map((d, i) => (
-            <li key={i} className={cn(d.severity === 'error' ? 'text-bad' : 'text-ink-2')}>
-              <span className="font-mono">{d.code}</span> {d.message}
-            </li>
-          ))}
-        </ul>
-      )}
+      <ProposalDiagnostics diagnostics={proposal.diagnostics} />
       {showDiff && <DiffView label="提案の差分" before={beforeText(proposal.raw_proposal)} after={afterText(proposal.raw_proposal)} />}
     </div>
   )

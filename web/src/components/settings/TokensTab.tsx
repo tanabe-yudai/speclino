@@ -8,20 +8,12 @@ import { ToneBadge } from '@/components/app/ToneBadge'
 import { ErrorState } from '@/components/ErrorState'
 import { LoadingState } from '@/components/LoadingState'
 import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { formatDateTime } from '@/services/format'
 import { MCP_TOKEN_STATUS_LABELS, mcpTokenStatus } from '@/services/mcpTokens'
 import type { IssuedMcpToken, McpTokenInfo } from '@/types/mcpToken'
+import { RevokeTokenDialog } from './RevokeTokenDialog'
 
 /** ワークスペースの owner が エージェント接続トークンを発行・失効する。 */
 export function TokensTab({ slug }: { slug: string }) {
@@ -158,22 +150,12 @@ export function TokensTab({ slug }: { slug: string }) {
         </ul>
       )}
 
-      <Dialog open={revoking !== null} onOpenChange={(open) => !open && setRevoking(null)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>「{revoking?.name}」を失効させますか？</DialogTitle>
-            <DialogDescription>以後このトークンではエージェントを接続できなくなります。元には戻せません。</DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <DialogClose asChild>
-              <Button variant="secondary">やめる</Button>
-            </DialogClose>
-            <Button variant="destructive" onClick={confirmRevoke}>
-              失効させる
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <RevokeTokenDialog
+        token={revoking}
+        consequence="以後このトークンではエージェントを接続できなくなります。"
+        onCancel={() => setRevoking(null)}
+        onConfirm={confirmRevoke}
+      />
     </div>
   )
 }
