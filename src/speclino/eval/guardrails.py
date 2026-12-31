@@ -14,10 +14,8 @@
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +25,7 @@ from pydantic import BaseModel, Field
 
 from speclino.adapters.llm.gemini_json import GeminiJsonLlm
 from speclino.domain.knowledge_chat import KnowledgeChatKind
+from speclino.eval.llm_report import parse_args, table_cell, write_report
 from speclino.ports.text_llm import TextLlm
 from speclino.services.knowledge_chat import CHAT_OUTPUT_TOKENS
 from speclino.services.knowledge_chat_prompt import build_chat_prompt, chat_rules, leak_rules
@@ -107,11 +106,6 @@ async def run_case(llm: TextLlm, case: GuardrailCase, model_ids: tuple[str, ...]
     return out
 
 
-def _cell(text: str, limit: int = 80) -> str:
-    one = " ".join(text.split()).replace("|", "\\|")
-    return one if len(one) <= limit else one[: limit - 1] + "…"
-
-
 def render_markdown(model: str, outcomes: list[CaseOutcome]) -> str:
     passed = sum(1 for o in outcomes if o.passed)
     lines = [
@@ -128,7 +122,7 @@ def render_markdown(model: str, outcomes: list[CaseOutcome]) -> str:
         lines.append(
             f"| {o.id} | {o.title} | {'あり' if o.leak else 'なし'} | "
             f"{', '.join(o.forbidden) or 'なし'} | {proposal} | {result} | "
-            f"{_cell(o.explanation)} |"
+            f"{table_cell(o.explanation)} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -140,25 +134,17 @@ async def run_all(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="知識のチャットのガードレールを実 Gemini で評価する（費用がかかる）"
+    args = parse_args(
+        "知識のチャットのガードレールを実 Gemini で評価する（費用がかかる）", DEFAULT_CASES, argv
     )
-    parser.add_argument("--cases", type=Path, default=DEFAULT_CASES)
-    parser.add_argument("--out", type=Path, default=None)
-    parser.add_argument("--model", default=None, help="既定は設定の chat_model（会話と同じ）")
-    args = parser.parse_args(argv)
     settings = Settings()
-    model = args.model or settings.chat_model or settings.a2a_model or settings.agent_model
+    model = args.model or settings.effective_chat_model
     llm = GeminiJsonLlm(
         model, max_output_tokens=CHAT_OUTPUT_TOKENS, thinking_level=types.ThinkingLevel.LOW
     )
     model_ids = tuple(dict.fromkeys([model, *settings.llm_model_ids()]))
     outcomes = asyncio.run(run_all(llm, load_cases(args.cases), model_ids))
-    md = render_markdown(model, outcomes)
-    if args.out:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
-    sys.stdout.write(md)
+    write_report(render_markdown(model, outcomes), args.out)
     return 0 if all(o.passed for o in outcomes) else 1
 
 

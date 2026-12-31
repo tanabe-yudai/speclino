@@ -18,9 +18,10 @@ from pydantic import ValidationError
 from speclino.adapters.llm.gemini_json import GeminiJsonLlm
 from speclino.agent.consultant.tools import ConsultBudget
 from speclino.api.auth import require_user
+from speclino.api.body import read_limited
 from speclino.api.deps import AppState, get_state
 from speclino.api.errors import api_error, error_responses
-from speclino.api.routes.spec_preview import PreviewRequest, _read_limited
+from speclino.api.routes.spec_preview import PreviewRequest
 from speclino.domain.domain_spec import DomainSpec
 from speclino.domain.knowledge import SpecSuggestions
 from speclino.domain.spec_ir import SpecIR
@@ -48,8 +49,7 @@ class SuggestUnavailable(SuggestRefused):
 def _llm(state: AppState) -> TextLlm:
     """提案の LLM。Gemini のクライアントは初回に作り、state に置いて使い回す。"""
     if state.spec_suggest_llm is None:
-        settings = state.settings
-        state.spec_suggest_llm = GeminiJsonLlm(settings.a2a_model or settings.agent_model)
+        state.spec_suggest_llm = GeminiJsonLlm(state.settings.effective_a2a_model)
     return state.spec_suggest_llm
 
 
@@ -103,7 +103,7 @@ async def suggest_spec(
             await require_member(s, slug, user.uid)
     except WorkspaceNotFound as e:
         raise api_error(404, "workspace_not_found", "ワークスペースが無い") from e
-    raw = await _read_limited(request)
+    raw = await read_limited(request)
     try:
         body = PreviewRequest.model_validate_json(raw)
     except ValidationError as e:

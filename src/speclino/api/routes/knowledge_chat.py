@@ -148,8 +148,7 @@ _THINKING_LEVELS = {
 
 
 def _model(state: AppState) -> str:
-    settings = state.settings
-    return settings.chat_model or settings.a2a_model or settings.agent_model
+    return state.settings.effective_chat_model
 
 
 def _llm(state: AppState) -> TextLlm:
