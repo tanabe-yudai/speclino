@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import shutil
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -294,6 +295,66 @@ def test_checker_exception_is_unknown_and_gate_fails(
     assert res.gate.status == "fail"
 
 
+@pytest.mark.parametrize(
+    ("target", "requirement_id"),
+    [
+        ("check_trace", "cancel#OrderService.cancel_order"),
+        ("check_state_machine", "status"),
+        ("RelationChecker.check", "vocab#r1"),
+    ],
+)
+def test_every_diagram_checker_exception_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str, requirement_id: str
+) -> None:
+    """順序・遷移・関係の検査器の例外も、その義務だけを UNKNOWN にする。"""
+
+    def boom(*_a: object, **_k: object) -> list[object]:
+        raise RuntimeError("壊れた")
+
+    monkeypatch.setattr(f"{check_pipeline.__name__}.{target}", boom)
+    classes = CLASSES.replace("\n```", "\n    OrderService ..> Inventory : [r1] 在庫\n```")
+    md = "# 注文の取消\n\n" + classes + "\n" + sequence() + "\n" + STATES
+    res = run_check(request(make_repo(tmp_path / "r"), knowledge(spec_revision("u", md))))
+    broken = [f for f in res.findings.findings if "検査器の例外" in f.message]
+    assert broken and {f.requirement_id for f in broken} == {requirement_id}
+    assert all(f.verdict == "UNKNOWN" and "壊れた" in f.message for f in broken)
+
+
+def test_analysis_exception_is_unknown_and_not_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """解析の例外は、その振る舞いを使う義務を UNKNOWN にする。同じ振る舞いは解析し直さない。"""
+    analyzed: list[str] = []
+
+    def boom(_root: object, behavior_id: str, *_a: object, **_k: object) -> object:
+        analyzed.append(behavior_id)
+        raise RuntimeError("解析器が壊れた")
+
+    monkeypatch.setattr(check_pipeline, "analyze_repo", boom)
+    res = run_check(request(make_repo(tmp_path / "r"), knowledge(spec_revision("u", UML))))
+    findings = [
+        f
+        for f in res.findings.findings
+        if f.requirement_id in ("cancel#OrderService.cancel_order", "status")
+    ]
+    assert all(f.verdict == "UNKNOWN" for f in findings)
+    failed = [f.behavior_id for f in findings if "RuntimeError: 解析器が壊れた" in f.message]
+    assert failed == ["OrderService.cancel_order", "OrderService.cancel_order", "cancel_order"]
+    assert sorted(analyzed) == ["OrderService.cancel_order", "cancel_order"]
+    assert by_req(findings)["cancel#OrderService.cancel_order"].message.startswith(
+        "振る舞い OrderService.cancel_order を解析できない"
+    )
+
+
+def test_approved_spec_without_compiled_result_is_unknown(tmp_path: Path) -> None:
+    rev = spec_revision("u", UML)
+    rev = rev.model_copy(update={"content": rev.content.model_copy(update={"compiled": None})})
+    res = run_check(request(make_repo(tmp_path / "r"), knowledge(rev)))
+    f = by_req(res.findings.findings)["spec:u"]
+    assert f.verdict == "UNKNOWN" and "u@1 に変換結果（compiled）が無い" in f.message
+    assert res.gate.status == "fail"
+
+
 def test_missing_obligation_finding_is_synthesized(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -418,6 +479,24 @@ def test_write_result_without_legacy_spec(tmp_path: Path) -> None:
     written = write_result(res, tmp_path / "out")
     assert "spec-ir.json" not in written
     assert {"run-manifest.json", "findings.json", "gate.json", "review.md"} <= set(written)
+
+
+def test_write_result_writes_one_file_per_behavior(tmp_path: Path) -> None:
+    """旧形式の仕様が 2 つ以上なら、仕様と Code IR を振る舞いごとのファイルに分ける。"""
+    root = make_repo(tmp_path / "r")
+    res = run_check(CheckRequest(repo_root=root, head_sha="WORKTREE", source_roots=(".",)))
+    [spec], [code] = res.spec_irs, res.code_irs
+    two = replace(
+        res,
+        spec_irs=[spec, spec.model_copy(update={"behavior_id": "other"})],
+        code_irs=[code, code.model_copy(update={"behavior_id": "other"})],
+    )
+    written = write_result(two, tmp_path / "out")
+    names = {
+        f"{kind}.{b}.json" for kind in ("spec-ir", "code-ir") for b in ("cancel_order", "other")
+    }
+    assert names <= set(written) and "code-ir.json" not in written
+    assert all(written[n].is_file() for n in names)
 
 
 def test_selfcheck_still_reads_frozen_copy(tmp_path: Path) -> None:
