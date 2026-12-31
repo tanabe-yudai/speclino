@@ -120,6 +120,7 @@ from speclino.domain.spec_ir import RuleLevel, SpecIR
 from speclino.domain.uml import CallLabel, CompiledSpec
 from speclino.frontend.python.index import RepoIndex
 from speclino.reporter.json_out import write_artifacts
+from speclino.services import knowledge_sync
 from speclino.services.attestations import (
     CONFIG_CHANGE_REQUIREMENT_ID,
     applied_attestations,
@@ -1093,9 +1094,6 @@ def _writes_attribute(code: CodeIR, attribute: str) -> bool:
 
 def _lock_finding(req: CheckRequest, knowledge: ResolvedKnowledge, now: datetime) -> Finding:
     """PR の head の `.speclino/lock.json` の鮮度（S68、必須）。repo ID が無ければ UNKNOWN。"""
-    # knowledge_sync → knowledge_registry → check_pipeline の循環を避けて関数内で import する
-    from speclino.services import knowledge_sync
-
     if req.github_repo_id is None:
         return Finding(
             id=f"knowledge:{knowledge_sync.LOCK_REQUIREMENT_ID}",
@@ -1310,8 +1308,6 @@ def _fill_expected(
     規約の Finding は `<rule>:<path>` でも出るので、その接頭辞があれば出たとみなす。補った規約の
     ID は levels にルールの level を入れる（無いと mandatory 扱い）。
     """
-    from speclino.services.knowledge_sync import LOCK_REQUIREMENT_ID
-
     findings, expected = _fill_spec_expected(findings, inputs, by_unit)
     present = [f.requirement_id for f in findings.findings]
     missing_policy = [
@@ -1324,7 +1320,7 @@ def _fill_expected(
     for rid in missing_policy:
         levels[rid] = policy_result.rules_by_id[rid].level
     if not is_base:
-        expected.append(LOCK_REQUIREMENT_ID)
+        expected.append(knowledge_sync.LOCK_REQUIREMENT_ID)
     return findings, list(dict.fromkeys(expected))
 
 
