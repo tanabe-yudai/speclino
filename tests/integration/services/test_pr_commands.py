@@ -186,12 +186,14 @@ async def test_accepted_command_without_run_starts_nothing(ctx: Ctx) -> None:
 async def test_each_command_is_authorized_and_audited(ctx: Ctx) -> None:
     """1 つのコメントに複数のコマンドがあれば、それぞれ判定して監査に残し、run は 1 つだけ作る。"""
     await ctx.open_pr(1)
-    res = await ctx.comment(1, f"/speclino approve-spec bad\n/speclino approve-spec {SPEC_HASH}")
-    assert [r["accepted"] for r in res["commands"]] == [False, True]
+    other = "sha256:" + "1" * 64
+    commands = [f"/speclino approve-spec {t}" for t in ("bad", SPEC_HASH, other)]
+    res = await ctx.comment(1, "\n".join(commands))
+    assert [r["accepted"] for r in res["commands"]] == [False, True, True]
     audits = await ctx.command_audits(1)
-    assert sorted(a.decision for a in audits) == ["accepted", "rejected"]
+    assert sorted(a.decision for a in audits) == ["accepted", "accepted", "rejected"]
     assert {(a.actor, a.action) for a in audits} == {("approver", "command.approve-spec")}
-    assert [a.target for a in await ctx.approvals()] == [SPEC_HASH]
+    assert {a.target for a in await ctx.approvals()} == {SPEC_HASH, other}
     assert len(await ctx.runs()) == 2
 
 
@@ -209,7 +211,9 @@ async def test_unregistered_repo_has_no_approver(ctx: Ctx, command: str) -> None
     unknown = f"{ctx.repo}-unknown"
     res = await ctx.post(comment_payload(unknown, 1, command, "approver"), "issue_comment")
     assert res["status"] == "handled"
-    assert [r["accepted"] for r in res["commands"]] == [False]
+    assert [(r["accepted"], r["reason"]) for r in res["commands"]] == [
+        (False, "approver は承認者ではない（監査に記録）")
+    ]
     async with ctx.state.session_factory() as s:
         stmt = select(Project).where(Project.repo_full_name == unknown)
         assert (await s.execute(stmt)).first() is None
@@ -341,7 +345,9 @@ async def test_enqueue_failure_lets_the_delivery_be_retried(
     ctx: Ctx, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """キューに入れられなければ配信の記録を消す。再配信で作り直し、前の run は置き換える。"""
-    payload, delivery = pr_payload(ctx.repo, HEAD, BASE, 1), uuid.uuid4().hex
+    await ctx.open_pr(1)
+    payload = comment_payload(ctx.repo, 1, f"/speclino approve-spec {SPEC_HASH}", "approver")
+    delivery = uuid.uuid4().hex
 
     async def fail(run_id: uuid.UUID) -> None:
         raise RuntimeError("キューに入れられない")
@@ -349,8 +355,8 @@ async def test_enqueue_failure_lets_the_delivery_be_retried(
     with monkeypatch.context() as m:
         m.setattr(ctx.queue, "enqueue", fail)
         with pytest.raises(RuntimeError, match="キューに入れられない"):
-            await ctx.post(payload, "pull_request", delivery)
-    res = await ctx.post(payload, "pull_request", delivery)
+            await ctx.post(payload, "issue_comment", delivery)
+    res = await ctx.post(payload, "issue_comment", delivery)
     assert res["status"] == "queued"
-    assert [r.exec_state for r in await ctx.runs()] == ["superseded", "queued"]
-    assert (await ctx.post(payload, "pull_request", delivery))["status"] == "duplicate"
+    assert [r.exec_state for r in await ctx.runs()] == ["superseded", "superseded", "queued"]
+    assert (await ctx.post(payload, "issue_comment", delivery))["status"] == "duplicate"
