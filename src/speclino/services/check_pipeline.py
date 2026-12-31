@@ -271,19 +271,135 @@ class _Inputs:
     spec_units: list[SpecUnit] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class _Run:
+    """1 回の判定（head または base）を通して変わらない前提。"""
+
+    req: CheckRequest
+    is_base: bool
+    run_id: str
+    created_at: datetime
+    limits: AnalysisLimits
+    snapshot: SnapshotRef
+    inputs: _Inputs
+
+    @property
+    def project_dir(self) -> Path:
+        return self.req.resolved_project_dir
+
+    @property
+    def config_dir(self) -> Path | None:
+        """規約の定義と免除を読む場所。
+
+        bundle の run は信頼側（worker が取ったデフォルトブランチ）から読む。信頼側が無ければ
+        読まない（None）。検査の対象は head。
+        """
+        return self.req.trusted_root if self.req.knowledge is not None else self.project_dir
+
+    @property
+    def local_specs(self) -> bool:
+        return self.req.knowledge is None and self.req.spec_dir is not None
+
+    @property
+    def team_policy(self) -> PolicyRevision | None:
+        knowledge = self.req.knowledge
+        return knowledge.policy if knowledge is not None else self.req.team_policy
+
+    @property
+    def spec_irs(self) -> list[SpecIR]:
+        return [u.spec for u in self.inputs.units]
+
+
+@dataclass(frozen=True)
+class _Base:
+    """先に判定した base。無い・失敗したときは result が None。"""
+
+    result: CheckResult | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class _Code:
+    """`_Inputs.units` と同じ並びの Code IR と、増分解析の記録。"""
+
+    code_irs: list[CodeIR]
+    records: list[BehaviorAnalysis]
+    override_text: str | None
+
+
+@dataclass(frozen=True)
+class _Verdicts:
+    """旧形式・図・規約の判定をまとめたもの（免除と確定の適用前）。"""
+
+    findings: Findings
+    levels: dict[str, RuleLevel]
+    policy: _PolicyRunResult
+    expected: list[str]
+
+
+@dataclass(frozen=True)
+class _Gated:
+    """免除と人の確定を当てたゲートの結果。"""
+
+    findings: Findings
+    gate: GateResult
+    fail_on: tuple[Verdict, ...]
+    today: date
+    waivers: list[Waiver]
+    waived: frozenset[str]
+    cleared: frozenset[str]
+
+
 def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
-    project_dir = req.resolved_project_dir
     limits = clamp(req.limits)
     created_at = req.now or datetime.now(UTC)
-    knowledge = req.knowledge
-    local_specs = knowledge is None and req.spec_dir is not None
-    if knowledge is not None:
-        inputs = _bundle_inputs(req, project_dir, knowledge)
-    elif local_specs:
+    inputs = _load_inputs(req)
+    snapshot = SnapshotRef(
+        snapshot_id=req.head_sha,
+        repository=str(req.repo_root),
+        commit=None if req.head_sha == "WORKTREE" else req.head_sha,
+    )
+    override, override_text = _load_override(req.code_ir_override, [u.spec for u in inputs.units])
+    run_id = req.run_id or str(uuid4())
+    run = _Run(req, is_base, run_id, created_at, limits, snapshot, inputs)
+
+    # base があれば先に判定する。head の再利用判定（到達ハッシュ・入力ハッシュの比較）と
+    # 意味差分の両方が base の Code IR / Findings を必要とするため
+    base = _Base(*_run_base(req, run_id)) if req.base_root is not None else _Base()
+    code = _analyze_code(run, base, override, override_text)
+    verdicts = _collect_verdicts(run, base, code)
+    findings, diff, base_side = _compare_with_base(run, base, code, verdicts.findings)
+    gated = _decide_gate(run, verdicts, findings)
+    return CheckResult(
+        manifest=_run_manifest(run, code, verdicts, gated),
+        spec_irs=run.spec_irs,
+        code_irs=code.code_irs,
+        findings=gated.findings,
+        gate=gated.gate,
+        validation=inputs.validations,
+        policy_findings=verdicts.policy.findings,
+        gate_levels=verdicts.levels,
+        waived_finding_ids=gated.waived,
+        cleared_finding_ids=gated.cleared,
+        waivers=gated.waivers,
+        domain=inputs.domain,
+        bindings=inputs.bindings,
+        contracts=inputs.contracts,
+        semantic_diff=diff,
+        base_side=base_side,
+        base_error=base.error,
+    )
+
+
+def _load_inputs(req: CheckRequest) -> _Inputs:
+    """仕様・対応・契約を読む。Spec IR の検証エラーは `CheckInputError`。"""
+    project_dir = req.resolved_project_dir
+    if req.knowledge is not None:
+        inputs = _bundle_inputs(req, project_dir, req.knowledge)
+    elif req.spec_dir is not None:
         inputs = _local_spec_inputs(req, project_dir)
     else:
         inputs = _git_inputs(req, project_dir)
-
     error_messages = [
         f"{report.spec.behavior_id}: [{d.code}] {d.rule_id or '-'} {d.path or ''} {d.message}"
         for report in inputs.validations
@@ -291,36 +407,27 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
     ]
     if error_messages:
         raise CheckInputError("Spec IR の検証エラー:\n" + "\n".join(error_messages))
+    return inputs
 
-    snapshot = SnapshotRef(
-        snapshot_id=req.head_sha,
-        repository=str(req.repo_root),
-        commit=None if req.head_sha == "WORKTREE" else req.head_sha,
-    )
-    spec_irs = [u.spec for u in inputs.units]
-    bindings, contracts = inputs.bindings, inputs.contracts
 
-    override, override_text = _load_override(req.code_ir_override, spec_irs)
-    run_id = req.run_id or str(uuid4())
-
-    # S28/S41c: base があれば先に判定する。head の再利用判定（到達ハッシュ・入力ハッシュの
-    # 比較）と意味差分の両方が base の Code IR / Findings を必要とするため
-    base_result: CheckResult | None = None
-    base_error: str | None = None
-    if req.base_root is not None:
-        base_result, base_error = _run_base(req, run_id)
-    # 再利用時に実際の Code IR を取り出す索引（判定自体は _decide_reuse が base_result を見る）
+def _analyze_code(
+    run: _Run, base: _Base, override: CodeIR | None, override_text: str | None
+) -> _Code:
+    """旧形式の仕様ごとに Code IR を用意する（手書きの指定 → base の再利用 → 解析の順）。"""
+    req, inputs = run.req, run.inputs
+    # 再利用時に実際の Code IR を取り出す索引（判定自体は _decide_reuse が base の結果を見る）
     base_code_by_id = (
-        {c.behavior_id: c for c in base_result.code_irs} if base_result is not None else {}
+        {c.behavior_id: c for c in base.result.code_irs} if base.result is not None else {}
     )
-
     code_irs: list[CodeIR] = []
     analysis_records: list[BehaviorAnalysis] = []
     for unit in inputs.units:
         spec = unit.spec
         # 到達関数群のハッシュは override 時も含め常に計算する（再利用の判定材料にしないときも
         # manifest に残し、「解析していない」ことを隠さない）
-        digest = reachable_source_hash(req.repo_root, spec.behavior_id, bindings, req.source_roots)
+        digest = reachable_source_hash(
+            req.repo_root, spec.behavior_id, inputs.bindings, req.source_roots
+        )
         inputs_hash = _inputs_hash(
             rules_content_hash(spec.rules),
             unit.domain_hash,
@@ -334,45 +441,49 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
             )
             continue
         reused, reason = _decide_reuse(
-            req, spec.behavior_id, digest, inputs_hash, base_result, base_error
+            req, spec.behavior_id, digest, inputs_hash, base.result, base.error
         )
         if reused:
-            code = rebase_snapshot(base_code_by_id[spec.behavior_id], snapshot)
+            code = rebase_snapshot(base_code_by_id[spec.behavior_id], run.snapshot)
         else:
             code = analyze_repo(
                 req.repo_root,
                 spec.behavior_id,
                 unit.domain,
-                bindings,
-                contracts,
-                limits,
-                snapshot,
+                inputs.bindings,
+                inputs.contracts,
+                run.limits,
+                run.snapshot,
                 req.source_roots,
             )
         code_irs.append(code)
         analysis_records.append(
             _analysis_record(spec.behavior_id, digest, inputs_hash, reused, reason)
         )
+    return _Code(code_irs, analysis_records, override_text)
 
-    engine_config = EngineConfig(solver_timeout_ms=limits.solver_timeout_ms)
+
+def _collect_verdicts(run: _Run, base: _Base, code_result: _Code) -> _Verdicts:
+    """旧形式の仕様・規約・図の義務を判定し、1 つの Findings にまとめる。"""
+    req, inputs, knowledge = run.req, run.inputs, run.req.knowledge
+    code_irs = code_result.code_irs
+    engine_config = EngineConfig(solver_timeout_ms=run.limits.solver_timeout_ms)
     # 再利用した Code IR でも findings は必ず作り直す（finding id の安定と判定の決定性のため。
     # 省くのは analyze_repo（静的解析）だけ）
     findings_parts = [
-        evaluate(unit.spec, code, unit.domain, engine_config, run_id)
+        evaluate(unit.spec, code, unit.domain, engine_config, run.run_id)
         for unit, code in zip(inputs.units, code_irs, strict=True)
     ]
-    combined = _merge_findings(findings_parts, run_id)
-    levels: dict[str, RuleLevel] = {rule.id: rule.level for spec in spec_irs for rule in spec.rules}
+    combined = _merge_findings(findings_parts, run.run_id)
+    levels: dict[str, RuleLevel] = {
+        rule.id: rule.level for spec in run.spec_irs for rule in spec.rules
+    }
 
-    team_policy = knowledge.policy if knowledge is not None else req.team_policy
-    # bundle の run は規約の定義・免除を信頼側（worker が取ったデフォルトブランチ）から読む。
-    # 信頼側が無ければ読まない（None）。検査の対象は head
-    config_dir: Path | None = req.trusted_root if knowledge is not None else project_dir
     policy_result = _run_policies(
-        project_dir,
-        team_policy,
+        run.project_dir,
+        run.team_policy,
         tolerate_errors=knowledge is not None,
-        config_dir=config_dir,
+        config_dir=run.config_dir,
         llm_findings=req.llm_findings,
     )
     knowledge_findings: list[Finding] = []
@@ -380,7 +491,7 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
     for unit, part in zip(inputs.units, findings_parts, strict=True):
         if unit.unit_name is not None:
             by_unit.setdefault(unit.unit_name, []).extend(part.findings)
-    if knowledge is not None or local_specs:
+    if knowledge is not None or run.local_specs:
         codes = {
             (unit.spec.behavior_id, unit.domain_hash): code
             for unit, code in zip(inputs.units, code_irs, strict=True)
@@ -390,8 +501,8 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
             source_roots=req.source_roots,
             bindings=inputs.bindings,
             contracts=inputs.contracts,
-            limits=limits,
-            snapshot=snapshot,
+            limits=run.limits,
+            snapshot=run.snapshot,
             config=engine_config,
         )
         uml_by_unit, uml_levels = uml_findings(target, inputs.spec_units, codes)
@@ -399,20 +510,22 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
             knowledge_findings.extend(found)
             by_unit.setdefault(name, []).extend(found)
         levels.update(uml_levels)
-        if local_specs:
+        if run.local_specs:
             notices = _no_requirement_notices(inputs)
             knowledge_findings.extend(notices)
             levels.update({f.requirement_id: "advisory" for f in notices})
-        elif knowledge is not None and not is_base:
-            knowledge_findings.append(_lock_finding(req, knowledge, created_at))
-            dirs = [project_dir] if config_dir is None else [project_dir, config_dir]
+        elif knowledge is not None and not run.is_base:
+            knowledge_findings.append(_lock_finding(req, knowledge, run.created_at))
+            dirs = (
+                [run.project_dir] if run.config_dir is None else [run.project_dir, run.config_dir]
+            )
             notice = _git_specs_notice(dirs, inputs)
             if notice is not None:
                 knowledge_findings.append(notice)
-            changed = _config_change_notice(project_dir, config_dir)
+            changed = _config_change_notice(run.project_dir, run.config_dir)
             if changed is not None:
                 knowledge_findings.append(changed)
-            scope_changes = _scope_change_findings(knowledge, inputs, base_result, req.head_sha)
+            scope_changes = _scope_change_findings(knowledge, inputs, base.result, req.head_sha)
             knowledge_findings.extend(f for f, _ in scope_changes)
             levels.update({f.requirement_id: lv for f, lv in scope_changes})
     combined = _with_extra_findings(
@@ -423,38 +536,50 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
     expected: list[str] = []
     if knowledge is not None:
         combined, expected = _fill_expected(
-            combined, inputs, policy_result, levels, is_base, by_unit
+            combined, inputs, policy_result, levels, run.is_base, by_unit
         )
-    elif local_specs:
+    elif run.local_specs:
         combined, expected = _fill_spec_expected(combined, inputs, by_unit)
         expected = list(dict.fromkeys(expected))
 
     combined = _with_uml_coverage(combined, inputs, by_unit)
+    return _Verdicts(combined, levels, policy_result, expected)
 
-    # S28: base の判定と Finding 同士を突き合わせる（head を base 仕様に照合しない）
-    diff: SemanticDiff | None = None
-    base_side: DiffSide | None = None
-    if req.base_root is not None:
-        base_side = (
-            DiffSide(req.base_sha, base_result.spec_irs, base_result.code_irs, base_result.findings)
-            if base_result is not None
-            else None
-        )
-        head_side = DiffSide(req.head_sha, spec_irs, code_irs, combined)
-        diff = semantic_diff(base_side, head_side, base_error)
-        combined = annotate_findings(combined, diff)
 
+def _compare_with_base(
+    run: _Run, base: _Base, code: _Code, findings: Findings
+) -> tuple[Findings, SemanticDiff | None, DiffSide | None]:
+    """base の判定と Finding 同士を突き合わせる（head を base 仕様に照合しない）。"""
+    req = run.req
+    if req.base_root is None:
+        return findings, None, None
+    result = base.result
+    base_side = (
+        DiffSide(req.base_sha, result.spec_irs, result.code_irs, result.findings)
+        if result is not None
+        else None
+    )
+    head_side = DiffSide(req.head_sha, run.spec_irs, code.code_irs, findings)
+    diff = semantic_diff(base_side, head_side, base.error)
+    return annotate_findings(findings, diff), diff, base_side
+
+
+def _decide_gate(run: _Run, verdicts: _Verdicts, combined: Findings) -> _Gated:
+    """免除と人の確定を当てて、ゲートを決める。"""
+    req = run.req
     fail_on = req.fail_on or DEFAULT_FAIL_ON
     # 例外（免除）: 有効期限内で対象が一致する VIOLATED だけ。適合には書き換えず別記する（AC-009）。
     # exceptions_allowed=False のルール（チーム規約 + プロジェクト固有の規約の両方）は
-    # policy_result.rules_by_id に載っているので、対象・期限が一致していても免除しない。
+    # verdicts.policy.rules_by_id に載っているので、対象・期限が一致していても免除しない。
     exceptions = (
-        _load_exceptions(config_dir) if config_dir is not None else PolicyExceptions(exceptions=[])
+        _load_exceptions(run.config_dir)
+        if run.config_dir is not None
+        else PolicyExceptions(exceptions=[])
     )
     today = req.today or date.today()
-    waivers = waivers_for(combined, exceptions, today, policy_result.rules_by_id)
+    waivers = waivers_for(combined, exceptions, today, verdicts.policy.rules_by_id)
     waived = frozenset(w.finding_id for w in waivers)
-    rejected = rejected_exceptions_for(combined, exceptions, today, policy_result.rules_by_id)
+    rejected = rejected_exceptions_for(combined, exceptions, today, verdicts.policy.rules_by_id)
     combined = _annotate_rejected_waivers(combined, rejected)
     # S70: attested の確定が一致する REVIEW は阻止しない（verdict は REVIEW のまま。確定は
     # manifest に残す）。LLM 支援の「指摘なし」も人の確定までは阻止する（#114 のユーザー判断）
@@ -462,18 +587,23 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
     cleared = apply_attestations(combined, attestations)
     gate = replace(
         aggregate_gate(
-            combined, levels, GatePolicy(fail_on=fail_on, mode=req.mode), waived, cleared
+            combined, verdicts.levels, GatePolicy(fail_on=fail_on, mode=req.mode), waived, cleared
         ),
         self_attested_ids=self_attested_ids(combined, attestations, True),
         self_attest_unverified_ids=self_attested_ids(combined, attestations, None),
     )
+    return _Gated(combined, gate, fail_on, today, waivers, waived, cleared)
 
+
+def _run_manifest(run: _Run, code: _Code, verdicts: _Verdicts, gated: _Gated) -> RunManifest:
+    """入力ハッシュ・版・上限・増分解析の記録。"""
+    req, inputs, knowledge = run.req, run.inputs, run.req.knowledge
     compiled_versions = sorted(
         {u.compiled.parser_version for u in inputs.spec_units if u.compiled is not None}
     )
-    manifest = RunManifest(
-        run_id=run_id,
-        created_at=created_at,
+    return RunManifest(
+        run_id=run.run_id,
+        created_at=run.created_at,
         inputs=RunInputs(
             repository=str(req.repo_root),
             head_commit=req.head_sha,
@@ -483,9 +613,11 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
             bindings_hash=inputs.bindings_hash,
             domain_hash=inputs.domain_hash,
             contracts_hash=inputs.contracts_hash,
-            policy_hash=_combined_hash(policy_result.texts),
-            team_policy_hash=policy_result.team_policy_hash,
-            code_ir_hash=content_hash(override_text) if override_text is not None else None,
+            policy_hash=_combined_hash(verdicts.policy.texts),
+            team_policy_hash=verdicts.policy.team_policy_hash,
+            code_ir_hash=content_hash(code.override_text)
+            if code.override_text is not None
+            else None,
         ),
         versions=RunVersions(
             speclino=__version__,
@@ -493,16 +625,16 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
             engine=ENGINE_VERSION,
             solver=z3.get_version_string(),
         ),
-        limits=limits,
-        fail_on=list(fail_on),
+        limits=run.limits,
+        fail_on=list(gated.fail_on),
         mode=req.mode,
-        policy_team=team_policy.team if team_policy is not None else None,
-        policy_revision=team_policy.revision if team_policy is not None else None,
-        analysis=analysis_records,
+        policy_team=run.team_policy.team if run.team_policy is not None else None,
+        policy_revision=run.team_policy.revision if run.team_policy is not None else None,
+        analysis=code.records,
         bundle_generation=knowledge.bundle.generation if knowledge is not None else None,
         bundle_hash=bundle_hash(knowledge.bundle) if knowledge is not None else None,
         uml_parser_version=",".join(compiled_versions) or None,
-        expected_requirement_ids=expected,
+        expected_requirement_ids=verdicts.expected,
         out_of_scope_diagrams=[
             OutOfScopeDiagram(spec=u.name, diagram_id=d)
             for u in inputs.spec_units
@@ -510,30 +642,10 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
         ],
         trusted_commit=req.trusted_sha if knowledge is not None and req.trusted_root else None,
         source_roots=list(req.source_roots),
-        today=today,
+        today=gated.today,
         bindings_patch=dict(req.bindings_patch or {}),
         llm_assessment_keys=sorted(set(req.llm_assessment_keys)),
-        attestations=applied_attestations(combined, attestations),
-    )
-
-    return CheckResult(
-        manifest=manifest,
-        spec_irs=spec_irs,
-        code_irs=code_irs,
-        findings=combined,
-        gate=gate,
-        validation=inputs.validations,
-        policy_findings=policy_result.findings,
-        gate_levels=levels,
-        waived_finding_ids=waived,
-        cleared_finding_ids=cleared,
-        waivers=waivers,
-        domain=inputs.domain,
-        bindings=bindings,
-        contracts=contracts,
-        semantic_diff=diff,
-        base_side=base_side,
-        base_error=base_error,
+        attestations=applied_attestations(gated.findings, list(req.attestations)),
     )
 
 
