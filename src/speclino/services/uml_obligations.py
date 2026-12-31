@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -51,12 +51,12 @@ class _Diagrams:
     domain: DomainSpec
     resolver: OperationResolver
     bindings: Bindings
+    # 名前の一致で見つけた操作。解析で中まで展開する
+    expand: frozenset[str]
     # Code IR を使い回すキー（domain と名前の一致の対応が同じなら、同じ解析結果になる）
     cache_key: str
-
-    @property
-    def stereotypes(self) -> dict[str, str]:
-        return {c.name: c.stereotype for c in self.compiled.classes}
+    # クラス図のクラス名 → ステレオタイプ
+    stereotypes: Mapping[str, str]
 
     def bound(self, behavior_id: str) -> frozenset[str]:
         """behavior が対応を持つ変数のうち、型環境にあるもの。"""
@@ -123,11 +123,14 @@ class _UmlChecker:
         domain = check_domain(compiled, unit_domain)
         implicit = implicit_names(compiled, self.target.bindings, self.locator, self.index)
         resolver = OperationResolver(self.target.bindings, implicit)
+        bindings = resolver.analysis_bindings()
+        expand = resolver.implicit_operations()
         # 旧形式の解析（codes の初期値）と同じ domain・対応なら同じキーで再利用する
         cache_key = content_hash(canonical_json(domain.model_dump(mode="json")))
         if implicit:
             cache_key += "|" + content_hash(canonical_json(dict(sorted(implicit.items()))))
-        return _Diagrams(compiled, domain, resolver, resolver.analysis_bindings(), cache_key)
+        stereotypes = {c.name: c.stereotype for c in compiled.classes}
+        return _Diagrams(compiled, domain, resolver, bindings, expand, cache_key, stereotypes)
 
     def _code_for(self, spec: _Diagrams, behavior_id: str) -> CodeIR | str:
         """behavior の Code IR。解析できなければ理由。(behavior, キー) ごとに 1 回だけ解析する。"""
@@ -146,7 +149,7 @@ class _UmlChecker:
                 self.target.limits,
                 self.target.snapshot,
                 self.target.source_roots,
-                spec.resolver.implicit_operations(),
+                spec.expand,
             )
         except Exception as e:  # noqa: BLE001 - 解析できないものは UNKNOWN にする
             self.failures[key] = f"{type(e).__name__}: {e}"
