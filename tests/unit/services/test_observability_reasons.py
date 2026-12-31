@@ -58,7 +58,7 @@ PINNED: list[tuple[str, str, str, UnknownReason]] = [
     ),
     ("conformance/state_check.py", '"解析経路が無い"', "解析経路が無い", "unbound"),
     (
-        "services/check_pipeline.py",
+        "services/uml_obligations.py",
         'f"図の遷移を行うコードが対応に無い（',
         "図の遷移を行うコードが対応に無い（bindings のどの振る舞いの解析経路にも代入が無い）",
         "unbound",

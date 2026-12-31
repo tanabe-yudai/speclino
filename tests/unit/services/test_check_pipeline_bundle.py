@@ -32,7 +32,7 @@ from speclino.domain.policy import (
     PolicyVerifierRef,
 )
 from speclino.domain.spec_ir import SpecIR
-from speclino.services import check_pipeline
+from speclino.services import check_pipeline, uml_obligations
 from speclino.services.check_pipeline import CheckRequest, run_check, write_result
 from speclino.services.knowledge_inputs import bundle_hash
 from speclino.services.knowledge_registry import content_hash as artifact_hash
@@ -282,7 +282,7 @@ def test_checker_exception_is_unknown_and_gate_fails(
     def boom(*_a: object, **_k: object) -> list[object]:
         raise RuntimeError("壊れた")
 
-    monkeypatch.setattr(check_pipeline, "check_structure", boom)
+    monkeypatch.setattr(uml_obligations, "check_structure", boom)
     res = run_check(
         request(
             make_repo(tmp_path / "r"),
@@ -311,7 +311,7 @@ def test_every_diagram_checker_exception_is_unknown(
     def boom(*_a: object, **_k: object) -> list[object]:
         raise RuntimeError("壊れた")
 
-    monkeypatch.setattr(f"{check_pipeline.__name__}.{target}", boom)
+    monkeypatch.setattr(f"{uml_obligations.__name__}.{target}", boom)
     classes = CLASSES.replace("\n```", "\n    OrderService ..> Inventory : [r1] 在庫\n```")
     md = "# 注文の取消\n\n" + classes + "\n" + sequence() + "\n" + STATES
     res = run_check(request(make_repo(tmp_path / "r"), knowledge(spec_revision("u", md))))
@@ -330,7 +330,7 @@ def test_analysis_exception_is_unknown_and_not_retried(
         analyzed.append(behavior_id)
         raise RuntimeError("解析器が壊れた")
 
-    monkeypatch.setattr(check_pipeline, "analyze_repo", boom)
+    monkeypatch.setattr(uml_obligations, "analyze_repo", boom)
     res = run_check(request(make_repo(tmp_path / "r"), knowledge(spec_revision("u", UML))))
     findings = [
         f
@@ -359,7 +359,7 @@ def test_missing_obligation_finding_is_synthesized(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """検査器が Finding を返さなかった義務は UNKNOWN（missing_finding）で補う（5.2）。"""
-    monkeypatch.setattr(check_pipeline, "check_state_machine", lambda *a, **k: [])
+    monkeypatch.setattr(uml_obligations, "check_state_machine", lambda *a, **k: [])
     res = run_check(request(make_repo(tmp_path / "r"), knowledge(spec_revision("u", UML))))
     f = by_req(res.findings.findings)["status"]
     assert (f.verdict, f.category) == ("UNKNOWN", "missing_finding")
@@ -635,14 +635,14 @@ def test_missing_obligation_is_checked_per_spec(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """2 つの spec が同じ義務 ID を持っても、片方の Finding で他方の欠落を隠さない。"""
-    real = check_pipeline.check_structure
+    real = uml_obligations.check_structure
     calls: list[str] = []
 
     def first_call_drops(ob: Any, *a: Any, **k: Any) -> list[Any]:
         calls.append(ob.id)
         return [] if len(calls) == 1 else real(ob, *a, **k)
 
-    monkeypatch.setattr(check_pipeline, "check_structure", first_call_drops)
+    monkeypatch.setattr(uml_obligations, "check_structure", first_call_drops)
     res = run_check(
         request(
             make_repo(tmp_path / "r"), knowledge(spec_revision("a", UML), spec_revision("b", UML))

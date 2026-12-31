@@ -45,10 +45,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
-from functools import partial
 from pathlib import Path
 from typing import Literal, cast
 from uuid import uuid4
@@ -61,8 +59,7 @@ from speclino import __version__
 from speclino.analysis.limits import DEFAULT_LIMITS, clamp
 from speclino.analysis.path_analyzer import ANALYZER_VERSION, analyze_repo
 from speclino.analysis.reachability import attribute_writes, reachable_source_hash
-from speclino.analysis.relation_check import RelationChecker
-from speclino.analysis.structure_check import SymbolLocator, check_structure
+from speclino.analysis.structure_check import SymbolLocator
 from speclino.conformance.diagram_scope import (
     ElementKind,
     narrow,
@@ -83,11 +80,8 @@ from speclino.conformance.expected import (
     uml_coverage,
 )
 from speclino.conformance.gate import DEFAULT_FAIL_ON, GatePolicy, GateResult, aggregate_gate
-from speclino.conformance.obligation import ObligationContext
 from speclino.conformance.reasons import finding_id
 from speclino.conformance.semantic_diff import DiffSide, annotate_findings, semantic_diff
-from speclino.conformance.state_check import check_state_machine
-from speclino.conformance.trace_check import check_trace
 from speclino.domain.assessment import Attestation
 from speclino.domain.bindings import Bindings, OperationContract
 from speclino.domain.code_ir import (
@@ -117,7 +111,6 @@ from speclino.domain.run import (
 )
 from speclino.domain.semantic_diff import SemanticDiff
 from speclino.domain.spec_ir import RuleLevel, SpecIR
-from speclino.domain.uml import CallLabel, CompiledSpec
 from speclino.frontend.python.index import RepoIndex
 from speclino.reporter.json_out import write_artifacts
 from speclino.services import knowledge_sync
@@ -131,6 +124,7 @@ from speclino.services.code_ir_rebase import rebase_snapshot
 from speclino.services.content_hashes import canonical_json, policy_package_hash
 from speclino.services.knowledge_inputs import OperationResolver, SpecUnit, bundle_hash, spec_units
 from speclino.services.llm_policies import ATTEST_ALL_HOW
+from speclino.services.uml_obligations import implicit_names, uml_findings
 from speclino.spec import (
     ValidationReport,
     content_hash,
@@ -142,7 +136,6 @@ from speclino.spec import (
     validate_spec_ir,
 )
 from speclino.spec.uml import compile_spec
-from speclino.spec.uml.compile import check_domain
 from speclino.verifiers.base import Snapshot
 from speclino.verifiers.catalog import policy_registry
 from speclino.verifiers.exceptions import load_policy_exceptions
@@ -392,7 +385,17 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
             (unit.spec.behavior_id, unit.domain_hash): code
             for unit, code in zip(inputs.units, code_irs, strict=True)
         }
-        uml_by_unit, uml_levels = _uml_findings(req, inputs, limits, snapshot, engine_config, codes)
+        uml_by_unit, uml_levels = uml_findings(
+            req.repo_root,
+            req.source_roots,
+            inputs.spec_units,
+            inputs.bindings,
+            inputs.contracts,
+            limits,
+            snapshot,
+            engine_config,
+            codes,
+        )
         for name, found in uml_by_unit.items():
             knowledge_findings.extend(found)
             by_unit.setdefault(name, []).extend(found)
@@ -718,7 +721,7 @@ def _bundle_inputs(req: CheckRequest, project_dir: Path, knowledge: ResolvedKnow
     for unit in units:
         inputs.spec_markdown_texts.append(unit.markdown)
         if unit.compiled is None:
-            continue  # _uml_findings が UNKNOWN にする
+            continue  # uml_findings が UNKNOWN にする
         domain = unit.domain or DomainSpec()
         domain_text = canonical_json(domain.model_dump(mode="json"))
         domain_hash = content_hash(domain_text)
@@ -819,7 +822,7 @@ def _scoped_units(req: CheckRequest, bindings: Bindings, units: list[SpecUnit]) 
         if not unit.workspace_wide or compiled is None:
             out.append(unit)
             continue
-        resolver = OperationResolver(bindings, _implicit_names(compiled, bindings, locator, index))
+        resolver = OperationResolver(bindings, implicit_names(compiled, bindings, locator, index))
 
         def resolves(kind: ElementKind, name: str, resolver: OperationResolver = resolver) -> bool:
             if kind in ("class", "module"):
@@ -835,261 +838,6 @@ def _scoped_units(req: CheckRequest, bindings: Bindings, units: list[SpecUnit]) 
             replace(unit, compiled=narrow(compiled, skipped), out_of_scope_diagrams=tuple(skipped))
         )
     return out
-
-
-def _uml_findings(
-    req: CheckRequest,
-    inputs: _Inputs,
-    limits: AnalysisLimits,
-    snapshot: SnapshotRef,
-    config: EngineConfig,
-    codes: dict[tuple[str, str], CodeIR],
-) -> tuple[dict[str, list[Finding]], dict[str, RuleLevel]]:
-    """UML の義務（構造・順序・包含・遷移）を S64 の検査に通す。戻り値は spec（artifact 名）ごと。
-
-    - 型環境は仕様の domain にクラス図の列挙・属性の変数を足したもの（`check_domain`）
-    - 図の操作・入口は bindings、無ければ名前の一致で見つけたコードの関数（`_implicit_names`）に写す
-    - 順序・包含: 入口の操作 → behavior（`OperationResolver.behavior`）。無ければ UNKNOWN。
-      ガードの変数がその behavior の対応（variables）に無ければ UNKNOWN
-    - 遷移: 入口を持たないので、状態の属性を対応（variables）に持つ behavior の Code IR で検査する
-      （behavior ごと）。属性への代入が無い behavior の VERIFIED は数えない。どの behavior にも
-      代入が無ければ UNKNOWN
-    - Code IR は (behavior, domain, 名前の一致の対応) ごとに 1 回だけ作る。解析の例外はその義務を
-      UNKNOWN にする
-    - 検査器の例外も UNKNOWN（黙って落とさない。偽の VERIFIED にしない）
-    """
-    by_unit: dict[str, list[Finding]] = {}
-    levels: dict[str, RuleLevel] = {}
-    failures: dict[tuple[str, str], str] = {}
-    locator = SymbolLocator(req.repo_root, req.source_roots, inputs.bindings.modules)
-    relations = RelationChecker(req.repo_root, req.source_roots, inputs.bindings.modules)
-    index = RepoIndex(req.repo_root, req.source_roots)
-
-    def code_for(
-        behavior_id: str,
-        domain: DomainSpec,
-        cache_key: str,
-        bindings: Bindings,
-        expand: frozenset[str] = frozenset(),
-    ) -> CodeIR | str:
-        key = (behavior_id, cache_key)
-        if key in codes:
-            return codes[key]
-        if key in failures:
-            return failures[key]
-        try:
-            code = analyze_repo(
-                req.repo_root,
-                behavior_id,
-                domain,
-                bindings,
-                inputs.contracts,
-                limits,
-                snapshot,
-                req.source_roots,
-                expand,
-            )
-        except Exception as e:  # noqa: BLE001 - 解析できないものは UNKNOWN にする
-            failures[key] = f"{type(e).__name__}: {e}"
-            return failures[key]
-        codes[key] = code
-        return code
-
-    def guarded(ctx: ObligationContext, check: Callable[[], list[Finding]]) -> list[Finding]:
-        try:
-            return check()
-        except Exception as e:  # noqa: BLE001 - 検査器の例外は UNKNOWN
-            return [ctx.unknown(f"検査器の例外で判定できない（{type(e).__name__}: {e}）")]
-
-    writes: dict[str, list[str]] = {}
-
-    def writers_of(attr: str) -> list[str]:
-        if attr not in writes:
-            writes[attr] = attribute_writes(req.repo_root, attr, req.source_roots)
-        return writes[attr]
-
-    for unit in inputs.spec_units:
-        findings = by_unit.setdefault(unit.name, [])
-        compiled = unit.compiled
-        if compiled is None:
-            ctx = ObligationContext(
-                f"spec:{unit.name}", f"spec:{unit.name}", "mandatory", "command_invocation"
-            )
-            findings.append(
-                ctx.unknown(
-                    f"承認済みの仕様 {unit.name}@{unit.revision} に変換結果（compiled）が無い",
-                    ["仕様を承認し直す"],
-                )
-            )
-            continue
-        levels.update(obligation_levels(compiled))
-        domain = check_domain(compiled, unit.domain)
-        implicit = _implicit_names(compiled, inputs.bindings, locator, index)
-        resolver = OperationResolver(inputs.bindings, implicit)
-        bindings = resolver.analysis_bindings()
-        expand = resolver.implicit_operations()
-        # 旧形式の解析（codes の初期値）と同じ domain・対応なら同じキーで再利用する
-        cache_key = content_hash(canonical_json(domain.model_dump(mode="json")))
-        if implicit:
-            cache_key += "|" + content_hash(canonical_json(dict(sorted(implicit.items()))))
-        stereotypes = {c.name: c.stereotype for c in compiled.classes}
-
-        def bound(
-            behavior_id: str, bindings: Bindings = bindings, domain: DomainSpec = domain
-        ) -> frozenset[str]:
-            b = bindings.behaviors[behavior_id]
-            return frozenset(v for v in b.variables if v in domain.variables)
-
-        for st in compiled.structure:
-            ctx = ObligationContext(st.id, st.id.split("#", 1)[0], st.level, "command_invocation")
-            findings.extend(
-                guarded(
-                    ctx,
-                    partial(
-                        check_structure,
-                        st,
-                        req.repo_root,
-                        req.source_roots,
-                        module=stereotypes.get(st.class_name) == "module",
-                        modules=inputs.bindings.modules,
-                    ),
-                )
-            )
-        for rel in compiled.relations:
-            ctx = ObligationContext(
-                rel.id, rel.id.split("#", 1)[0], rel.level, "command_invocation"
-            )
-            findings.extend(guarded(ctx, partial(relations.check, rel, stereotypes)))
-        for tr in compiled.traces:
-            behavior_id = resolver.behavior(tr.entry_operation)
-            ctx = ObligationContext(
-                tr.id, behavior_id or tr.id.split("#", 1)[0], tr.level, "command_invocation"
-            )
-            if behavior_id is None:
-                findings.append(
-                    ctx.unknown(
-                        f"入口の操作 {tr.entry_operation} に対応する振る舞いが無い（bindings.yaml"
-                        " の behaviors に同名のキーも、entrypoint の名前の一致も、名前の一致する"
-                        "コードの関数も無い）",
-                        ["bindings.yaml の behaviors に入口の操作名をキーにした対応を書く"],
-                    )
-                )
-                continue
-            code = code_for(behavior_id, domain, cache_key, bindings, expand)
-            if isinstance(code, str):
-                findings.append(ctx.unknown(f"振る舞い {behavior_id} を解析できない（{code}）"))
-                continue
-            findings.extend(
-                guarded(
-                    ctx,
-                    partial(
-                        check_trace,
-                        tr,
-                        code,
-                        config,
-                        domain=domain,
-                        resolve_operation=resolver.operation,
-                        known_operations=resolver.known_operations([code]),
-                        bound_variables=bound(behavior_id),
-                    ),
-                )
-            )
-        for sm in compiled.state_machines:
-            writers = 0
-            for behavior_id in sorted(bindings.behaviors):
-                ctx = ObligationContext(sm.id, behavior_id, sm.level, "memory_state")
-                if sm.attribute not in bound(behavior_id):
-                    # 状態の変数の対応が無い振る舞いは、その属性への代入をイベントにできない。
-                    # 同じ名前の属性に代入し得るなら、図に無い遷移を見逃さないよう UNKNOWN にする
-                    where = writers_of(sm.attribute.rsplit(".", 1)[-1])
-                    if where:
-                        findings.append(
-                            ctx.unknown(
-                                f"リポジトリに {sm.attribute} に当たり得る属性への代入があるが"
-                                f"（{', '.join(where[:5])}{' ほか' if len(where) > 5 else ''}）、"
-                                f"振る舞い {behavior_id} に状態の変数の対応が無い"
-                                "（その代入を検査できない）",
-                                [
-                                    f"bindings.yaml の behaviors.{behavior_id}.variables に"
-                                    f" {sm.attribute} の対応を書く"
-                                ],
-                            )
-                        )
-                    continue
-                code = code_for(behavior_id, domain, cache_key, bindings, expand)
-                if isinstance(code, str):
-                    findings.append(ctx.unknown(f"振る舞い {behavior_id} を解析できない（{code}）"))
-                    continue
-                result = guarded(
-                    ctx,
-                    partial(
-                        check_state_machine,
-                        sm,
-                        code,
-                        config,
-                        domain=domain,
-                        bound_variables=bound(behavior_id),
-                    ),
-                )
-                if _writes_attribute(code, sm.attribute):
-                    writers += 1
-                else:
-                    # 代入しない behavior の「成立」は遷移の判定にならない（空の主張）
-                    result = [f for f in result if f.verdict != "VERIFIED_IN_SCOPE"]
-                findings.extend(result)
-            if writers == 0:
-                ctx = ObligationContext(sm.id, sm.id, sm.level, "memory_state")
-                findings.append(
-                    ctx.unknown(
-                        f"図の遷移を行うコードが対応に無い（bindings のどの振る舞いの解析経路にも"
-                        f" {sm.attribute} への代入が無い）",
-                        ["状態を変える処理を bindings.yaml の behaviors に対応づける"],
-                    )
-                )
-    return by_unit, levels
-
-
-def _implicit_names(
-    compiled: CompiledSpec, bindings: Bindings, locator: SymbolLocator, index: RepoIndex
-) -> dict[str, str]:
-    """bindings に対応の無い図の操作・入口（`<Class>.<method>`）を、名前の一致でコードに写す。
-
-    `<Class>` をクラス図のステレオタイプに従って一意なクラス（`<<module>>` なら一意なモジュール）
-    として探し、そこに `<method>` が定義されていれば完全修飾名にする（名前の一致が既定）。
-    見つからない・一意でないものは写さない（その要素は UNKNOWN になる）。
-    """
-    stereotypes = {c.name: c.stereotype for c in compiled.classes}
-    base = OperationResolver(bindings)
-    names: set[str] = set()
-    for tr in compiled.traces:
-        if base.explicit_behavior(tr.entry_operation) is None:
-            names.add(tr.entry_operation)
-        for t in tr.automaton.transitions:
-            if (
-                isinstance(t.label, CallLabel)
-                and base.explicit_operation(t.label.operation) is None
-            ):
-                names.add(t.label.operation)
-    out: dict[str, str] = {}
-    for name in sorted(names):
-        owner, _, method = name.rpartition(".")
-        kind = stereotypes.get(owner)
-        if kind not in ("class", "module"):
-            continue
-        located = locator.locate(owner, module=kind == "module")
-        if located.qualname is None or located.problem is not None:
-            continue
-        symbol = f"{located.qualname}.{method}"
-        if index.is_function(symbol):
-            out[name] = symbol
-    return out
-
-
-def _writes_attribute(code: CodeIR, attribute: str) -> bool:
-    """解析経路のどこかに attribute への代入（write イベントか state_updates）があるか。"""
-    return any(
-        (e.kind == "write" and e.target == attribute) for path in code.paths for e in path.events
-    ) or any(su.target == attribute for path in code.paths for su in path.state_updates)
 
 
 def _lock_finding(req: CheckRequest, knowledge: ResolvedKnowledge, now: datetime) -> Finding:
