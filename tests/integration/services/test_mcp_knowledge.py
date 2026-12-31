@@ -33,20 +33,20 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from speclino import sync_apply
-from speclino.adapters.localgit.local_code_host import LocalCodeHost
-from speclino.adapters.queue.inprocess import InProcessQueue
-from speclino.adapters.storage.fs import FileSystemBlobStore
 from speclino.api.app import create_app
-from speclino.api.deps import AppState
 from speclino.db.models import Project
 from speclino.domain.knowledge import ArtifactScope, InstructionsContent, SkillContent
 from speclino.domain.knowledge_sync import SyncIdentity, SyncPlan
 from speclino.services import bundle_signing, sync_tokens
 from speclino.services import knowledge_registry as kr
 from speclino.services import knowledge_sync as ks
-from speclino.services.review_run_service import ReviewRunConfig, ReviewRunService
 from speclino.settings import Settings
-from tests.integration.services.conftest import project_id_of, register_repo, repo_id_of
+from tests.integration.services.conftest import (
+    build_state,
+    project_id_of,
+    register_repo,
+    repo_id_of,
+)
 from tests.integration.services.test_knowledge_registry import _spec, stub_compiler
 from tests.integration.services.test_mcp_flow import _issue as issue_mcp_token
 
@@ -166,12 +166,8 @@ async def _sync_token(w: World) -> str:
 
 
 def _app(w: World) -> Any:
-    host = LocalCodeHost(repos={})
-    queue = InProcessQueue(lambda rid: None, immediate=False)  # type: ignore[arg-type,return-value]
-    blobs = FileSystemBlobStore(w.tmp / "blobs")
     settings = Settings(env="local", role="all", code_host_kind="local")
-    service = ReviewRunService(w.f, host, queue, blobs, ReviewRunConfig(agent_enabled=False))
-    return create_app(settings, AppState(settings, w.engine, w.f, host, queue, blobs, service))
+    return create_app(settings, build_state(w.engine, w.tmp, settings=settings))
 
 
 @asynccontextmanager

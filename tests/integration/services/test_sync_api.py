@@ -21,18 +21,17 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from typer.testing import CliRunner
 
 from speclino import cli, cli_sync, sync_apply
-from speclino.adapters.localgit.local_code_host import LocalCodeHost
-from speclino.adapters.queue.inprocess import InProcessQueue
-from speclino.adapters.storage.fs import FileSystemBlobStore
-from speclino.api.app import create_app
-from speclino.api.deps import AppState
 from speclino.domain.finding import Finding
 from speclino.domain.knowledge_sync import SyncPlan
 from speclino.services import knowledge_registry as kr
 from speclino.services import knowledge_sync as ks
-from speclino.services.review_run_service import ReviewRunConfig, ReviewRunService
-from speclino.settings import Settings
-from tests.integration.services.conftest import project_id_of, register_repo, repo_id_of
+from tests.integration.services.conftest import (
+    build_state,
+    open_client,
+    project_id_of,
+    register_repo,
+    repo_id_of,
+)
 
 pytestmark = [
     pytest.mark.integration,
@@ -63,17 +62,7 @@ async def ctx(engine: AsyncEngine, tmp_path: Path) -> AsyncIterator[Ctx]:
     members = {"owner1": "owner", "appr1": "approver", "member1": "member"}
     await register_repo(engine, f"e2e/{slug}", members, slug)
     await register_repo(engine, f"e2e/{other}", {"owner9": "owner"}, other)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    host = LocalCodeHost(repos={})
-    queue = InProcessQueue(lambda rid: None, immediate=False)  # type: ignore[arg-type,return-value]
-    blobs = FileSystemBlobStore(tmp_path / "blobs")
-    settings = Settings(env="local", role="all")
-    service = ReviewRunService(factory, host, queue, blobs, ReviewRunConfig(agent_enabled=False))
-    app = create_app(settings, AppState(settings, engine, factory, host, queue, blobs, service))
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c,
-    ):
+    async with open_client(build_state(engine, tmp_path)) as c:
         yield Ctx(
             c,
             engine,

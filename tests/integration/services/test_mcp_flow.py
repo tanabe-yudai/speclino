@@ -18,17 +18,21 @@ from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from speclino.adapters.localgit.local_code_host import LocalCodeHost
-from speclino.adapters.queue.inprocess import InProcessQueue
-from speclino.adapters.storage.fs import FileSystemBlobStore
 from speclino.api.app import create_app
-from speclino.api.deps import AppState, make_team_policy_resolver
+from speclino.api.deps import make_team_policy_resolver
 from speclino.db.repositories.mcp_tokens import McpTokenRepository
 from speclino.db.repositories.policy_revisions import PolicyRevisionRepository
 from speclino.services import mcp_tokens
-from speclino.services.review_run_service import ReviewRunConfig, ReviewRunService
+from speclino.services.review_run_service import ReviewRunConfig
 from speclino.settings import Settings
 from tests.integration.db.test_policy_revisions_repository import _package
-from tests.integration.services.conftest import E2E_TEAM, project_id_of, register_repo, repo_id_of
+from tests.integration.services.conftest import (
+    E2E_TEAM,
+    build_state,
+    project_id_of,
+    register_repo,
+    repo_id_of,
+)
 from tests.integration.services.test_review_run_service import make_demo_repo
 
 _DATABASE_URL = os.environ.get("SPECLINO_DATABASE_URL")
@@ -60,15 +64,8 @@ async def test_context_start_get_over_mcp(engine: AsyncEngine, tmp_path: Path) -
     token = await _issue(engine, E2E_TEAM)
     base, head, _ = make_demo_repo(tmp_path / "repo")
     host = LocalCodeHost(repos={repo: tmp_path / "repo"}, repo_ids={repo: repo_id_of(repo)})
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    holder: dict[str, ReviewRunService] = {}
-    queue = InProcessQueue(lambda rid: holder["svc"].execute(rid), immediate=True)
     settings = Settings(env="local", role="all", code_host_kind="local")
-    blobs = FileSystemBlobStore(tmp_path / "blobs")
-    service = ReviewRunService(factory, host, queue, blobs, ReviewRunConfig(agent_enabled=False))
-    holder["svc"] = service
-    state = AppState(settings, engine, factory, host, queue, blobs, service)
-    app = create_app(settings, state)
+    app = create_app(settings, build_state(engine, tmp_path, host=host, settings=settings))
     async with (
         app.router.lifespan_context(app),
         httpx2.AsyncClient(
@@ -134,14 +131,12 @@ async def test_context_get_serves_the_active_team_policy(
     base, _, _ = make_demo_repo(tmp_path / "repo")
     host = LocalCodeHost(repos={repo: tmp_path / "repo"}, repo_ids={repo: repo_id_of(repo)})
     factory = async_sessionmaker(engine, expire_on_commit=False)
-    queue = InProcessQueue(lambda rid: None, immediate=False)  # type: ignore[arg-type, return-value]
     settings = Settings(env="local", role="all", code_host_kind="local")
-    blobs = FileSystemBlobStore(tmp_path / "blobs")
     config = ReviewRunConfig(
         agent_enabled=False, resolve_team_policy=make_team_policy_resolver(factory)
     )
-    service = ReviewRunService(factory, host, queue, blobs, config)
-    app = create_app(settings, AppState(settings, engine, factory, host, queue, blobs, service))
+    state = build_state(engine, tmp_path, host=host, settings=settings, config=config)
+    app = create_app(settings, state)
 
     async def approve_revision(rule_id: str) -> None:
         async with factory() as session, session.begin():
@@ -196,21 +191,16 @@ async def test_a_token_reaches_only_its_own_workspace_and_stops_when_revoked(
         repos={repo_a: tmp_path / "repo", repo_b: tmp_path / "repo"},
         repo_ids={repo_a: repo_id_of(repo_a), repo_b: repo_id_of(repo_b)},
     )
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    holder: dict[str, ReviewRunService] = {}
-    queue = InProcessQueue(lambda rid: holder["svc"].execute(rid), immediate=True)
     settings = Settings(env="local", role="all", code_host_kind="local")
-    blobs = FileSystemBlobStore(tmp_path / "blobs")
-    service = ReviewRunService(factory, host, queue, blobs, ReviewRunConfig(agent_enabled=False))
-    holder["svc"] = service
-    run_b = await service.create_run(
+    state = build_state(engine, tmp_path, host=host, settings=settings)
+    run_b = await state.service.create_run(
         project_id=await project_id_of(engine, repo_b),
         head_sha=head,
         base_sha=base,
         pr_number=None,
         trigger="test",
     )
-    app = create_app(settings, AppState(settings, engine, factory, host, queue, blobs, service))
+    app = create_app(settings, state)
     async with (
         app.router.lifespan_context(app),
         httpx2.AsyncClient(
@@ -261,12 +251,8 @@ async def test_the_worker_builds_the_context_for_an_authorized_project(
     await register_repo(engine, repo, {})
     base, _, _ = make_demo_repo(tmp_path / "repo")
     host = LocalCodeHost(repos={repo: tmp_path / "repo"}, repo_ids={repo: repo_id_of(repo)})
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    queue = InProcessQueue(lambda rid: None, immediate=False)  # type: ignore[arg-type, return-value]
     settings = Settings(env="local", role="worker", code_host_kind="local")
-    blobs = FileSystemBlobStore(tmp_path / "blobs")
-    service = ReviewRunService(factory, host, queue, blobs, ReviewRunConfig(agent_enabled=False))
-    app = create_app(settings, AppState(settings, engine, factory, host, queue, blobs, service))
+    app = create_app(settings, build_state(engine, tmp_path, host=host, settings=settings))
     project_id = str(await project_id_of(engine, repo))
     body = {"project_id": project_id, "workspace": E2E_TEAM, "ref": base}
     async with (

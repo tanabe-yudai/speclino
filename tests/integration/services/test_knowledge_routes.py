@@ -16,18 +16,16 @@ import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine
 from typer.testing import CliRunner
 
-from speclino.adapters.localgit.local_code_host import LocalCodeHost
-from speclino.adapters.queue.inprocess import InProcessQueue
-from speclino.adapters.storage.fs import FileSystemBlobStore
-from speclino.api.app import create_app
-from speclino.api.deps import AppState
 from speclino.cli import app as cli_app
-from speclino.services.review_run_service import ReviewRunConfig, ReviewRunService
-from speclino.settings import Settings
-from tests.integration.services.conftest import project_id_of, register_repo
+from tests.integration.services.conftest import (
+    build_state,
+    open_client,
+    project_id_of,
+    register_repo,
+)
 
 pytestmark = [
     pytest.mark.integration,
@@ -50,17 +48,7 @@ async def ctx(engine: AsyncEngine, tmp_path: Path) -> AsyncIterator[Ctx]:
     other = f"e2e-kno-{uuid.uuid4().hex[:8]}"
     await register_repo(engine, f"e2e/{slug}", {"owner1": "owner", "member1": "member"}, slug)
     await register_repo(engine, f"e2e/{other}", {"owner9": "owner"}, other)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    host = LocalCodeHost(repos={})
-    queue = InProcessQueue(lambda rid: None, immediate=False)  # type: ignore[arg-type,return-value]
-    blobs = FileSystemBlobStore(tmp_path / "blobs")
-    settings = Settings(env="local", role="all")
-    service = ReviewRunService(factory, host, queue, blobs, ReviewRunConfig(agent_enabled=False))
-    app = create_app(settings, AppState(settings, engine, factory, host, queue, blobs, service))
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c,
-    ):
+    async with open_client(build_state(engine, tmp_path)) as c:
         yield c, slug, other, str(await project_id_of(engine, f"e2e/{slug}"))
 
 

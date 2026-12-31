@@ -8,20 +8,21 @@ import subprocess
 import uuid
 from pathlib import Path
 
-import httpx
 import pytest
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from speclino.adapters.llm.scripted import ScriptedLlm, call, text
 from speclino.adapters.localgit.local_code_host import LocalCodeHost
-from speclino.adapters.queue.inprocess import InProcessQueue
-from speclino.adapters.storage.fs import FileSystemBlobStore
-from speclino.api.app import create_app
-from speclino.api.deps import AppState
 from speclino.db.repositories import QuestionRepository, ReviewRunRepository
-from speclino.services.review_run_service import ReviewRunConfig, ReviewRunService
+from speclino.services.review_run_service import ReviewRunConfig
 from speclino.settings import Settings
-from tests.integration.services.conftest import register_repo, repo_id_of, set_project_approvers
+from tests.integration.services.conftest import (
+    build_state,
+    open_client,
+    register_repo,
+    repo_id_of,
+    set_project_approvers,
+)
 from tests.integration.services.test_api_flow import SECRET, comment_payload, pr_payload, signed
 
 _DATABASE_URL = os.environ.get("SPECLINO_DATABASE_URL")
@@ -74,9 +75,6 @@ async def test_question_then_answer_resumes_child_run(engine: AsyncEngine, tmp_p
     await register_repo(engine, repo)
     base, head = make_repo(tmp_path / "repo")
     host = LocalCodeHost(repos={repo: tmp_path / "repo"}, repo_ids={repo: repo_id_of(repo)})
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    holder: dict[str, ReviewRunService] = {}
-    queue = InProcessQueue(lambda rid: holder["svc"].execute(rid), immediate=True)
     # エージェントの台本: 契約を探し、候補を挙げて承認者に聞く
     llm = ScriptedLlm(
         steps=[
@@ -96,22 +94,10 @@ async def test_question_then_answer_resumes_child_run(engine: AsyncEngine, tmp_p
         ]
     )
     settings = Settings(env="local", role="all", github_webhook_secret=SECRET)
-    service = ReviewRunService(
-        factory,
-        host,
-        queue,
-        FileSystemBlobStore(tmp_path / "blobs"),
-        ReviewRunConfig(agent_enabled=True, model=llm),
-    )
-    holder["svc"] = service
-    state = AppState(
-        settings, engine, factory, host, queue, FileSystemBlobStore(tmp_path / "blobs"), service
-    )
-    app = create_app(settings, state)
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c,
-    ):
+    config = ReviewRunConfig(agent_enabled=True, model=llm)
+    state = build_state(engine, tmp_path, host=host, settings=settings, config=config)
+    factory = state.session_factory
+    async with open_client(state) as c:
         raw, headers = signed(pr_payload(repo, head, base, 7), "pull_request")
         first = (await c.post("/webhooks/github", content=raw, headers=headers)).json()
         run_id = uuid.UUID(first["run_id"])

@@ -19,16 +19,14 @@ from sqlalchemy import select
 from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from speclino.adapters.localgit.local_code_host import LocalCodeHost
-from speclino.adapters.queue.inprocess import InProcessQueue
-from speclino.adapters.storage.fs import FileSystemBlobStore
-from speclino.api.app import create_app
-from speclino.api.deps import AppState
 from speclino.db.models import AuditEvent
 from speclino.ports.github_users import GitHubUserLookupError
-from speclino.services.review_run_service import ReviewRunConfig, ReviewRunService
-from speclino.settings import Settings
-from tests.integration.services.conftest import project_id_of, register_repo
+from tests.integration.services.conftest import (
+    build_state,
+    open_client,
+    project_id_of,
+    register_repo,
+)
 
 _DATABASE_URL = os.environ.get("SPECLINO_DATABASE_URL")
 pytestmark = [
@@ -65,21 +63,9 @@ def users() -> _FakeUsers:
 async def client(
     engine: AsyncEngine, tmp_path: Path, users: _FakeUsers
 ) -> AsyncIterator[httpx.AsyncClient]:
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    holder: dict[str, ReviewRunService] = {}
-    queue = InProcessQueue(lambda rid: holder["svc"].execute(rid), immediate=True)
-    settings = Settings(env="local", role="all")
-    blobs = FileSystemBlobStore(tmp_path / "blobs")
-    host = LocalCodeHost(repos={})
-    service = ReviewRunService(factory, host, queue, blobs, ReviewRunConfig(agent_enabled=False))
-    holder["svc"] = service
-    state = AppState(settings, engine, factory, host, queue, blobs, service)
+    state = build_state(engine, tmp_path)
     state.github_users = users
-    app = create_app(settings, state)
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c,
-    ):
+    async with open_client(state) as c:
         yield c
 
 

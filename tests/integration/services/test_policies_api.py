@@ -18,13 +18,15 @@ import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from speclino.adapters.localgit.local_code_host import LocalCodeHost
-from speclino.adapters.queue.inprocess import InProcessQueue
-from speclino.adapters.storage.fs import FileSystemBlobStore
-from speclino.api.app import create_app
-from speclino.api.deps import AppState, make_team_policy_resolver
-from speclino.services.review_run_service import ReviewRunConfig, ReviewRunService
-from speclino.settings import Settings
-from tests.integration.services.conftest import project_id_of, register_repo, repo_id_of
+from speclino.api.deps import make_team_policy_resolver
+from speclino.services.review_run_service import ReviewRunConfig
+from tests.integration.services.conftest import (
+    build_state,
+    open_client,
+    project_id_of,
+    register_repo,
+    repo_id_of,
+)
 from tests.integration.services.test_review_run_service import make_demo_repo
 
 _DATABASE_URL = os.environ.get("SPECLINO_DATABASE_URL")
@@ -43,26 +45,13 @@ async def ctx(engine: AsyncEngine, tmp_path: Path) -> AsyncIterator[Ctx]:
     await register_repo(engine, repo, {"owner1": "owner", "member1": "member"}, team=slug)
     base, head, head2 = make_demo_repo(tmp_path / "repo")
     host = LocalCodeHost(repos={repo: tmp_path / "repo"}, repo_ids={repo: repo_id_of(repo)})
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    holder: dict[str, ReviewRunService] = {}
-    queue = InProcessQueue(lambda rid: holder["svc"].execute(rid), immediate=True)
-    blobs = FileSystemBlobStore(tmp_path / "blobs")
-    settings = Settings(env="local", role="all")
-    service = ReviewRunService(
-        factory,
-        host,
-        queue,
-        blobs,
-        ReviewRunConfig(
-            agent_enabled=False, resolve_team_policy=make_team_policy_resolver(factory)
+    config = ReviewRunConfig(
+        agent_enabled=False,
+        resolve_team_policy=make_team_policy_resolver(
+            async_sessionmaker(engine, expire_on_commit=False)
         ),
     )
-    holder["svc"] = service
-    app = create_app(settings, AppState(settings, engine, factory, host, queue, blobs, service))
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c,
-    ):
+    async with open_client(build_state(engine, tmp_path, host=host, config=config)) as c:
         yield (
             c,
             slug,

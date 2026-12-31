@@ -38,17 +38,13 @@ from speclino.a2a_server.executor import SkillCall, SkillHandler, SkillsUnavaila
 from speclino.a2a_server.handlers import build_deps, build_handlers, handlers_for
 from speclino.adapters.llm.scripted import ScriptedJsonLlm, ScriptedLlm, text
 from speclino.adapters.localgit.local_code_host import LocalCodeHost
-from speclino.adapters.queue.inprocess import InProcessQueue
-from speclino.adapters.storage.fs import FileSystemBlobStore
 from speclino.agent.gateway import ToolCall
-from speclino.api.app import create_app
 from speclino.api.deps import AppState, _SessionLedger
 from speclino.domain.a2a import SkillId
 from speclino.services.cost_guard import CostGuard
-from speclino.services.review_run_service import ReviewRunConfig, ReviewRunService
 from speclino.services.run_view import run_view
 from speclino.settings import Settings
-from tests.integration.services.conftest import register_repo, repo_id_of
+from tests.integration.services.conftest import build_state, open_client, register_repo, repo_id_of
 from tests.integration.services.test_mcp_flow import _issue
 from tests.integration.services.test_review_run_service import git, make_demo_repo
 from tests.unit.agent.consultant.test_spec_review import AMBIGUOUS, CLEAR, REVISION, SPEC_MD
@@ -101,27 +97,11 @@ async def _app(
             {"t": team},
         )
     token = await _issue(engine, team)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    host = host or LocalCodeHost(repos={})
-    holder: dict[str, ReviewRunService] = {}
-    queue = InProcessQueue(lambda rid: holder["svc"].execute(rid), immediate=True)
     settings = Settings(env="local", role="all", code_host_kind="local", a2a_enabled=True)
-    blobs = FileSystemBlobStore(tmp_path / "blobs")
-    service = ReviewRunService(
-        factory, host, queue, blobs, ReviewRunConfig(agent_enabled=False), cost_guard=cost_guard
-    )
-    holder["svc"] = service
-    state = AppState(settings, engine, factory, host, queue, blobs, service)
+    state = build_state(engine, tmp_path, host=host, settings=settings, cost_guard=cost_guard)
     state.a2a_handlers = handlers(state) if callable(handlers) else handlers
-    app = create_app(settings, state)
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
-            base_url="http://localhost",
-            headers={"Authorization": f"Bearer {token}"},
-        ) as http,
-    ):
+    headers = {"Authorization": f"Bearer {token}"}
+    async with open_client(state, "http://localhost", headers) as http:
         config = ClientConfig(streaming=False, httpx_client=http)
         yield http, ClientFactory(config).create(build_agent_card("http://localhost"))
 
