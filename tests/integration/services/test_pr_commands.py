@@ -335,3 +335,22 @@ async def test_failure_leaves_nothing_and_redelivery_succeeds(
     assert res["status"] == "queued"
     assert len(await ctx.approvals()) == 1 and len(await ctx.command_audits(1)) == 1
     assert ctx.queue.run_ids == [first, uuid.UUID(res["run_id"])]
+
+
+async def test_enqueue_failure_lets_the_delivery_be_retried(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """キューに入れられなければ配信の記録を消す。再配信で作り直し、前の run は置き換える。"""
+    payload, delivery = pr_payload(ctx.repo, HEAD, BASE, 1), uuid.uuid4().hex
+
+    async def fail(run_id: uuid.UUID) -> None:
+        raise RuntimeError("キューに入れられない")
+
+    with monkeypatch.context() as m:
+        m.setattr(ctx.queue, "enqueue", fail)
+        with pytest.raises(RuntimeError, match="キューに入れられない"):
+            await ctx.post(payload, "pull_request", delivery)
+    res = await ctx.post(payload, "pull_request", delivery)
+    assert res["status"] == "queued"
+    assert [r.exec_state for r in await ctx.runs()] == ["superseded", "queued"]
+    assert (await ctx.post(payload, "pull_request", delivery))["status"] == "duplicate"
