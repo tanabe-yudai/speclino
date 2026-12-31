@@ -662,6 +662,8 @@ AI（Vertex AI の Gemini と ADK）が、質問で要件を詰めてから、�
    claude mcp add --transport http speclino https://speclino-web-6h5m3svkja-an.a.run.app/mcp --header "Authorization: Bearer <トークン>"
    ```
 
+   この URL のサービスは 2026 年 12 月に公開を終了したため、今は接続できません
+
 3. `claude` を起動し、次を送ります（`<自分のアカウント名>` を置き換えます）
 
    ```
