@@ -782,10 +782,6 @@ def _finding(
     )
 
 
-def _member_keys(members: Iterable[BundleMember]) -> set[tuple[str, int, str]]:
-    return {(m.artifact_id, m.revision, m.content_hash) for m in members}
-
-
 def changed_members(
     locked: list[BundleMember], current: list[BundleMember]
 ) -> list[dict[str, Any]]:

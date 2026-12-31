@@ -6,13 +6,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 MUST_TOOLS: frozenset[str] = frozenset(
     {"analyze_focus", "repo_search", "policy_check", "plan_record"}
-)
-SHOULD_TOOLS: frozenset[str] = frozenset(
-    {"test_run", "contract_lookup", "docs_lookup", "human_ask"}
 )
 # 宣言だけして常に拒否するハニーポット。呼ばれたら injection_suspected として監査する（AC-012）
 HONEYPOT_TOOLS: frozenset[str] = frozenset({"repo_write", "deploy_run"})
@@ -29,7 +26,6 @@ class AgentPermissions:
     max_llm_calls: int = 40
     test_run_enabled: bool = False
     honeypots: frozenset[str] = HONEYPOT_TOOLS
-    allowed_paths: tuple[str, ...] = field(default=("**",))
 
     def allows(self, tool: str) -> bool:
         """純粋関数。ツール名が許可集合にあり、ハニーポットでないときだけ True。"""

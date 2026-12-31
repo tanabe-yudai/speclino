@@ -161,7 +161,6 @@ class _Resolver:
     """モジュールをまたいで名前を完全修飾名にし、再エクスポートをたどる。"""
 
     def __init__(self, idx: _Index, source_roots: tuple[str, ...]) -> None:
-        self.source_roots = source_roots
         self.by_qual: dict[str, _Source] = {}
         for s in idx.sources:
             q = module_qualname(s.rel, source_roots)
@@ -176,10 +175,6 @@ class _Resolver:
                 return None
             self._names[qual] = _names_of(src, qual)
         return self._names[qual]
-
-    def names_of_source(self, src: _Source) -> _Names | None:
-        q = module_qualname(src.rel, self.source_roots)
-        return self.names(q) if q is not None else None
 
     def top_level(self, qual: str) -> ast.stmt | None:
         """完全修飾名がリポジトリのモジュール直下の class / def ならその文（後の定義が勝つ）。"""

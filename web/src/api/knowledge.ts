@@ -8,7 +8,6 @@ import type {
   ArtifactKind,
   ArtifactRevision,
   ArtifactSummary,
-  Bundle,
   RetireResult,
   SpecPreview,
   SpecPreviewRequest,
@@ -106,11 +105,6 @@ export function retireArtifact(
 /** 新しい順。 */
 export function listArtifactRevisions(slug: string, id: string): Promise<ArtifactRevision[]> {
   return apiFetch<ArtifactRevision[]>(`${art(slug, id)}/revisions`)
-}
-
-/** まだ bundle が無ければ null。 */
-export function getCurrentBundle(slug: string): Promise<Bundle | null> {
-  return nullOn404(apiFetch<Bundle>(`${ws(slug)}/bundles/current`), 'bundle_not_found')
 }
 
 export function previewSpec(slug: string, body: SpecPreviewRequest, signal?: AbortSignal): Promise<SpecPreview> {
