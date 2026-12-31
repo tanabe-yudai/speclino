@@ -93,12 +93,8 @@ from speclino.domain.bindings import Bindings, OperationContract
 from speclino.domain.code_ir import (
     AnalysisLimits,
     CodeIR,
-    Event,
     ReachabilityDigest,
-    StateUpdate,
-    UnknownCause,
 )
-from speclino.domain.code_ir import Path as CodePath
 from speclino.domain.common import SnapshotRef, SourceRef
 from speclino.domain.domain_spec import DomainSpec
 from speclino.domain.finding import (
@@ -130,6 +126,8 @@ from speclino.services.attestations import (
     apply_attestations,
     self_attested_ids,
 )
+from speclino.services.code_ir_rebase import rebase_snapshot
+from speclino.services.content_hashes import canonical_json, policy_package_hash
 from speclino.services.knowledge_inputs import OperationResolver, SpecUnit, bundle_hash, spec_units
 from speclino.services.llm_policies import ATTEST_ALL_HOW
 from speclino.spec import (
@@ -345,7 +343,7 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
             req, spec.behavior_id, digest, inputs_hash, base_result, base_error
         )
         if reused:
-            code = _rebase_snapshot(base_code_by_id[spec.behavior_id], snapshot)
+            code = rebase_snapshot(base_code_by_id[spec.behavior_id], snapshot)
         else:
             code = analyze_repo(
                 req.repo_root,
@@ -627,7 +625,7 @@ def _local_spec_inputs(req: CheckRequest, project_dir: Path) -> _Inputs:
             problems.append(f"{path.name}: {detail}")
             continue
         inputs.spec_markdown_texts.append(markdown)
-        inputs.spec_ir_texts.append(_canonical(result.compiled.model_dump(mode="json")))
+        inputs.spec_ir_texts.append(canonical_json(result.compiled.model_dump(mode="json")))
         inputs.spec_units.append(
             SpecUnit(
                 name=path.stem,
@@ -672,10 +670,6 @@ def _no_requirement_notices(inputs: _Inputs) -> list[Finding]:
             )
         )
     return out
-
-
-def _canonical(data: object) -> str:
-    return json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
 def _read_bindings(config_dir: Path) -> tuple[str | None, Bindings]:
@@ -725,10 +719,10 @@ def _bundle_inputs(req: CheckRequest, project_dir: Path, knowledge: ResolvedKnow
         if unit.compiled is None:
             continue  # _uml_findings が UNKNOWN にする
         domain = unit.domain or DomainSpec()
-        domain_text = _canonical(domain.model_dump(mode="json"))
+        domain_text = canonical_json(domain.model_dump(mode="json"))
         domain_hash = content_hash(domain_text)
         domain_texts[domain_text] = domain
-        inputs.spec_ir_texts.append(_canonical(unit.compiled.model_dump(mode="json")))
+        inputs.spec_ir_texts.append(canonical_json(unit.compiled.model_dump(mode="json")))
         if config_dir is None:
             continue  # 信頼できる対応が無いので旧形式は判定しない（_fill_expected が UNKNOWN）
         for spec in unit.compiled.legacy:
@@ -934,9 +928,9 @@ def _uml_findings(
         bindings = resolver.analysis_bindings()
         expand = resolver.implicit_operations()
         # 旧形式の解析（codes の初期値）と同じ domain・対応なら同じキーで再利用する
-        cache_key = content_hash(_canonical(domain.model_dump(mode="json")))
+        cache_key = content_hash(canonical_json(domain.model_dump(mode="json")))
         if implicit:
-            cache_key += "|" + content_hash(_canonical(dict(sorted(implicit.items()))))
+            cache_key += "|" + content_hash(canonical_json(dict(sorted(implicit.items()))))
         stereotypes = {c.name: c.stereotype for c in compiled.classes}
 
         def bound(
@@ -1436,8 +1430,7 @@ def _inputs_hash(
         "bindings": bindings_hash,
         "contracts": contracts_hash or "",
     }
-    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return content_hash(canonical)
+    return content_hash(canonical_json(payload))
 
 
 def _analysis_record(
@@ -1486,60 +1479,6 @@ def _decide_reuse(
     if base_analysis.inputs_hash != inputs_hash:
         return False, "inputs ハッシュが base と不一致"
     return True, "reachable と inputs が base と一致"
-
-
-def _rebase_ref(ref: SourceRef | None, snapshot_id: str) -> SourceRef | None:
-    return ref.model_copy(update={"snapshot_id": snapshot_id}) if ref is not None else None
-
-
-def _rebase_refs[T: (StateUpdate, Event, UnknownCause)](
-    items: list[T], snapshot_id: str
-) -> list[T]:
-    """`source_ref` を1つ持つ IR 要素のリストの snapshot_id を揃える。
-
-    `Path.state_updates` / `Path.events` / `Path.unknown_causes` / `CodeIR.unknown_causes` で
-    共通の形をまとめる。
-    """
-    return [
-        item.model_copy(update={"source_ref": _rebase_ref(item.source_ref, snapshot_id)})
-        for item in items
-    ]
-
-
-def _rebase_path(path: CodePath, snapshot_id: str) -> CodePath:
-    return path.model_copy(
-        update={
-            "state_updates": _rebase_refs(path.state_updates, snapshot_id),
-            "events": _rebase_refs(path.events, snapshot_id),
-            "outcome": path.outcome.model_copy(
-                update={"source_ref": _rebase_ref(path.outcome.source_ref, snapshot_id)}
-            ),
-            "unknown_causes": _rebase_refs(path.unknown_causes, snapshot_id),
-            "source_refs": [
-                r.model_copy(update={"snapshot_id": snapshot_id}) for r in path.source_refs
-            ],
-        }
-    )
-
-
-def _rebase_snapshot(code: CodeIR, snapshot: SnapshotRef) -> CodeIR:
-    """S41c: 再利用する base の Code IR の snapshot を head のものに差し替える。
-
-    トップレベルの `snapshot` だけでなく、経路内の各 `source_ref.snapshot_id` も揃える。
-    揃えないと、findings の `code_refs` に base の snapshot_id（base_sha）が残ってしまい、
-    「再利用の有無で findings が変わらない」（同じ入力 → 同じ結果）という決定性が、
-    base_sha と head_sha が異なる通常のケースで壊れる。symbol / path / line 等の中身は変えない
-    （どのファイルのどこかという内容は base のまま。「どの run の結果として見せるか」という
-    識別子だけを揃える）。
-    """
-    sid = snapshot.snapshot_id
-    return code.model_copy(
-        update={
-            "snapshot": snapshot,
-            "paths": [_rebase_path(p, sid) for p in code.paths],
-            "unknown_causes": _rebase_refs(code.unknown_causes, sid),
-        }
-    )
 
 
 def _write_domain(result: CheckResult, out_dir: Path, written: dict[str, Path]) -> None:
@@ -1681,20 +1620,6 @@ def _load_exceptions(project_dir: Path) -> PolicyExceptions:
     if not exceptions_path.is_file():
         return PolicyExceptions(exceptions=[])
     return load_policy_exceptions(yaml.safe_load(exceptions_path.read_text(encoding="utf-8")) or {})
-
-
-def policy_package_hash(package: PolicyPackage) -> str:
-    """規約パッケージの内容だけから決定的なハッシュを作る（S42）。
-
-    `_run_policies` がチーム規約から `RunInputs.team_policy_hash` を作るのに使い、
-    `replay_service` は DB から解決した改訂に対して同じ関数を呼んで manifest の値と比較する。
-    対象リポジトリのスナップショットが無くても再現できることが目的なので、`package` 単体
-    （team / revision を含まない）から計算する。
-    """
-    canonical = json.dumps(
-        package.model_dump(mode="json"), sort_keys=True, ensure_ascii=False, separators=(",", ":")
-    )
-    return content_hash(canonical)
 
 
 @dataclass

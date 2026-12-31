@@ -21,7 +21,7 @@ from speclino.db.repositories.policy_revisions import PolicyRevisionRepository
 from speclino.db.repositories.teams import TeamRepository
 from speclino.domain.knowledge_chat import NoteSource
 from speclino.domain.policy import PolicyPackage, PolicyRevision
-from speclino.services.check_pipeline import policy_package_hash
+from speclino.services.content_hashes import policy_package_hash
 from speclino.verifiers.catalog import KNOWN_VERIFIERS
 
 SEED_ACTOR = "seed"
