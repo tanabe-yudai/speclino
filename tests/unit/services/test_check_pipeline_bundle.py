@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -311,10 +312,15 @@ def test_every_diagram_checker_exception_is_unknown(
     def boom(*_a: object, **_k: object) -> list[object]:
         raise RuntimeError("壊れた")
 
-    monkeypatch.setattr(f"{uml_obligations.__name__}.{target}", boom)
     classes = CLASSES.replace("\n```", "\n    OrderService ..> Inventory : [r1] 在庫\n```")
     md = "# 注文の取消\n\n" + classes + "\n" + sequence() + "\n" + STATES
-    res = run_check(request(make_repo(tmp_path / "r"), knowledge(spec_revision("u", md))))
+    req = request(make_repo(tmp_path / "r"), knowledge(spec_revision("u", md)))
+    normal = run_check(req).findings.findings
+    monkeypatch.setattr(f"{uml_obligations.__name__}.{target}", boom)
+    res = run_check(req)
+    assert [f for f in res.findings.findings if f.requirement_id != requirement_id] == [
+        f for f in normal if f.requirement_id != requirement_id
+    ]
     broken = [f for f in res.findings.findings if "検査器の例外" in f.message]
     assert broken and {f.requirement_id for f in broken} == {requirement_id}
     assert all(f.verdict == "UNKNOWN" and "壊れた" in f.message for f in broken)
@@ -341,9 +347,37 @@ def test_analysis_exception_is_unknown_and_not_retried(
     failed = [f.behavior_id for f in findings if "RuntimeError: 解析器が壊れた" in f.message]
     assert failed == ["OrderService.cancel_order", "OrderService.cancel_order", "cancel_order"]
     assert sorted(analyzed) == ["OrderService.cancel_order", "cancel_order"]
+    unbound = [f.behavior_id for f in findings if "図の遷移を行うコードが対応に無い" in f.message]
+    assert unbound == ["status"]
     assert by_req(findings)["cancel#OrderService.cancel_order"].message.startswith(
         "振る舞い OrderService.cancel_order を解析できない"
     )
+
+
+def test_analysis_is_shared_only_between_specs_with_the_same_domain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同じ振る舞いの解析結果は、domain が同じ仕様の間でだけ使い回す。"""
+    analyzed: list[str] = []
+    analyze = uml_obligations.analyze_repo
+
+    def record(root: Path, behavior_id: str, *a: Any, **k: Any) -> Any:
+        analyzed.append(behavior_id)
+        return analyze(root, behavior_id, *a, **k)
+
+    monkeypatch.setattr(uml_obligations, "analyze_repo", record)
+    md = "# 注文の取消\n\n" + CLASSES + "\n" + sequence()
+    root = make_repo(tmp_path / "r")
+    name, variable = next(iter(DOMAIN.variables.items()))
+    wider = DOMAIN.model_copy(update={"variables": {**DOMAIN.variables, f"{name}_other": variable}})
+    same = knowledge(spec_revision("u", md), spec_revision("v", md))
+    run_check(request(root, same))
+    assert analyzed == ["OrderService.cancel_order"]
+    analyzed.clear()
+    run_check(
+        request(root, knowledge(spec_revision("u", md), spec_revision("v", md, domain=wider)))
+    )
+    assert analyzed == ["OrderService.cancel_order"] * 2
 
 
 def test_approved_spec_without_compiled_result_is_unknown(tmp_path: Path) -> None:
@@ -352,6 +386,7 @@ def test_approved_spec_without_compiled_result_is_unknown(tmp_path: Path) -> Non
     res = run_check(request(make_repo(tmp_path / "r"), knowledge(rev)))
     f = by_req(res.findings.findings)["spec:u"]
     assert f.verdict == "UNKNOWN" and "u@1 に変換結果（compiled）が無い" in f.message
+    assert f.id in [b.id for b in res.gate.blocking]
     assert res.gate.status == "fail"
 
 
@@ -496,7 +531,8 @@ def test_write_result_writes_one_file_per_behavior(tmp_path: Path) -> None:
         f"{kind}.{b}.json" for kind in ("spec-ir", "code-ir") for b in ("cancel_order", "other")
     }
     assert names <= set(written) and "code-ir.json" not in written
-    assert all(written[n].is_file() for n in names)
+    for name in names:
+        assert json.loads(written[name].read_text())["behavior_id"] == name.split(".")[1]
 
 
 def test_selfcheck_still_reads_frozen_copy(tmp_path: Path) -> None:
