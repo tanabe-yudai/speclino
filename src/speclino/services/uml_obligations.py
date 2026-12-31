@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
@@ -29,84 +30,57 @@ from speclino.spec import content_hash
 from speclino.spec.uml.compile import check_domain
 
 
+@dataclass(frozen=True)
+class UmlTarget:
+    """図の義務を検査する対象のコードと、解析の条件。"""
+
+    repo_root: Path
+    source_roots: tuple[str, ...]
+    bindings: Bindings
+    contracts: dict[str, OperationContract]
+    limits: AnalysisLimits
+    snapshot: SnapshotRef
+    config: EngineConfig
+
+
+@dataclass(frozen=True)
+class _Diagrams:
+    """1 つの仕様の図と、その操作・変数をコードに写す対応。"""
+
+    compiled: CompiledSpec
+    domain: DomainSpec
+    resolver: OperationResolver
+    bindings: Bindings
+    # Code IR を使い回すキー（domain と名前の一致の対応が同じなら、同じ解析結果になる）
+    cache_key: str
+
+    @property
+    def stereotypes(self) -> dict[str, str]:
+        return {c.name: c.stereotype for c in self.compiled.classes}
+
+    def bound(self, behavior_id: str) -> frozenset[str]:
+        """behavior が対応を持つ変数のうち、型環境にあるもの。"""
+        variables = self.bindings.behaviors[behavior_id].variables
+        return frozenset(v for v in variables if v in self.domain.variables)
+
+
 def uml_findings(
-    repo_root: Path,
-    source_roots: tuple[str, ...],
-    spec_units: list[SpecUnit],
-    base_bindings: Bindings,
-    contracts: dict[str, OperationContract],
-    limits: AnalysisLimits,
-    snapshot: SnapshotRef,
-    config: EngineConfig,
-    codes: dict[tuple[str, str], CodeIR],
+    target: UmlTarget, spec_units: list[SpecUnit], codes: dict[tuple[str, str], CodeIR]
 ) -> tuple[dict[str, list[Finding]], dict[str, RuleLevel]]:
-    """UML の義務（構造・順序・包含・遷移）を S64 の検査に通す。戻り値は spec（artifact 名）ごと。
+    """UML の義務（構造・関係・順序・遷移）を検査に通す。戻り値は spec（artifact 名）ごと。
 
     - 型環境は仕様の domain にクラス図の列挙・属性の変数を足したもの（`check_domain`）
     - 図の操作・入口は bindings、無ければ名前の一致で見つけたコードの関数（`implicit_names`）に写す
-    - 順序・包含: 入口の操作 → behavior（`OperationResolver.behavior`）。無ければ UNKNOWN。
-      ガードの変数がその behavior の対応（variables）に無ければ UNKNOWN
-    - 遷移: 入口を持たないので、状態の属性を対応（variables）に持つ behavior の Code IR で検査する
-      （behavior ごと）。属性への代入が無い behavior の VERIFIED は数えない。どの behavior にも
-      代入が無ければ UNKNOWN
-    - Code IR は (behavior, domain, 名前の一致の対応) ごとに 1 回だけ作る。解析の例外はその義務を
-      UNKNOWN にする
-    - 検査器の例外も UNKNOWN（黙って落とさない。偽の VERIFIED にしない）
+    - 解析・検査器の例外は、その義務の UNKNOWN にする（黙って落とさない。偽の VERIFIED にしない）
+
+    `codes` は解析済みの Code IR（旧形式の仕様の解析結果）。同じ振る舞いは解析し直さない。
     """
+    checker = _UmlChecker(target, codes)
     by_unit: dict[str, list[Finding]] = {}
     levels: dict[str, RuleLevel] = {}
-    failures: dict[tuple[str, str], str] = {}
-    locator = SymbolLocator(repo_root, source_roots, base_bindings.modules)
-    relations = RelationChecker(repo_root, source_roots, base_bindings.modules)
-    index = RepoIndex(repo_root, source_roots)
-
-    def code_for(
-        behavior_id: str,
-        domain: DomainSpec,
-        cache_key: str,
-        bindings: Bindings,
-        expand: frozenset[str] = frozenset(),
-    ) -> CodeIR | str:
-        key = (behavior_id, cache_key)
-        if key in codes:
-            return codes[key]
-        if key in failures:
-            return failures[key]
-        try:
-            code = analyze_repo(
-                repo_root,
-                behavior_id,
-                domain,
-                bindings,
-                contracts,
-                limits,
-                snapshot,
-                source_roots,
-                expand,
-            )
-        except Exception as e:  # noqa: BLE001 - 解析できないものは UNKNOWN にする
-            failures[key] = f"{type(e).__name__}: {e}"
-            return failures[key]
-        codes[key] = code
-        return code
-
-    def guarded(ctx: ObligationContext, check: Callable[[], list[Finding]]) -> list[Finding]:
-        try:
-            return check()
-        except Exception as e:  # noqa: BLE001 - 検査器の例外は UNKNOWN
-            return [ctx.unknown(f"検査器の例外で判定できない（{type(e).__name__}: {e}）")]
-
-    writes: dict[str, list[str]] = {}
-
-    def writers_of(attr: str) -> list[str]:
-        if attr not in writes:
-            writes[attr] = attribute_writes(repo_root, attr, source_roots)
-        return writes[attr]
-
     for unit in spec_units:
         findings = by_unit.setdefault(unit.name, [])
-        compiled = unit.compiled
-        if compiled is None:
+        if unit.compiled is None:
             ctx = ObligationContext(
                 f"spec:{unit.name}", f"spec:{unit.name}", "mandatory", "command_invocation"
             )
@@ -117,46 +91,115 @@ def uml_findings(
                 )
             )
             continue
-        levels.update(obligation_levels(compiled))
-        domain = check_domain(compiled, unit.domain)
-        implicit = implicit_names(compiled, base_bindings, locator, index)
-        resolver = OperationResolver(base_bindings, implicit)
-        bindings = resolver.analysis_bindings()
-        expand = resolver.implicit_operations()
+        levels.update(obligation_levels(unit.compiled))
+        findings.extend(checker.check(unit.compiled, unit.domain))
+    return by_unit, levels
+
+
+class _UmlChecker:
+    """1 つの対象に対する図の検査。リポジトリの索引と解析結果を、仕様をまたいで使い回す。"""
+
+    def __init__(self, target: UmlTarget, codes: dict[tuple[str, str], CodeIR]) -> None:
+        self.target = target
+        self.codes = codes
+        self.failures: dict[tuple[str, str], str] = {}
+        self.writers: dict[str, list[str]] = {}
+        modules = target.bindings.modules
+        self.locator = SymbolLocator(target.repo_root, target.source_roots, modules)
+        self.relation_checker = RelationChecker(target.repo_root, target.source_roots, modules)
+        self.index = RepoIndex(target.repo_root, target.source_roots)
+
+    def check(self, compiled: CompiledSpec, unit_domain: DomainSpec | None) -> list[Finding]:
+        """仕様 1 つの義務を、構造 → 関係 → 順序 → 遷移の順に検査する。"""
+        spec = self._diagrams(compiled, unit_domain)
+        return [
+            *self._structure(spec),
+            *self._relations(spec),
+            *self._traces(spec),
+            *self._state_machines(spec),
+        ]
+
+    def _diagrams(self, compiled: CompiledSpec, unit_domain: DomainSpec | None) -> _Diagrams:
+        domain = check_domain(compiled, unit_domain)
+        implicit = implicit_names(compiled, self.target.bindings, self.locator, self.index)
+        resolver = OperationResolver(self.target.bindings, implicit)
         # 旧形式の解析（codes の初期値）と同じ domain・対応なら同じキーで再利用する
         cache_key = content_hash(canonical_json(domain.model_dump(mode="json")))
         if implicit:
             cache_key += "|" + content_hash(canonical_json(dict(sorted(implicit.items()))))
-        stereotypes = {c.name: c.stereotype for c in compiled.classes}
+        return _Diagrams(compiled, domain, resolver, resolver.analysis_bindings(), cache_key)
 
-        def bound(
-            behavior_id: str, bindings: Bindings = bindings, domain: DomainSpec = domain
-        ) -> frozenset[str]:
-            b = bindings.behaviors[behavior_id]
-            return frozenset(v for v in b.variables if v in domain.variables)
+    def _code_for(self, spec: _Diagrams, behavior_id: str) -> CodeIR | str:
+        """behavior の Code IR。解析できなければ理由。(behavior, キー) ごとに 1 回だけ解析する。"""
+        key = (behavior_id, spec.cache_key)
+        if key in self.codes:
+            return self.codes[key]
+        if key in self.failures:
+            return self.failures[key]
+        try:
+            code = analyze_repo(
+                self.target.repo_root,
+                behavior_id,
+                spec.domain,
+                spec.bindings,
+                self.target.contracts,
+                self.target.limits,
+                self.target.snapshot,
+                self.target.source_roots,
+                spec.resolver.implicit_operations(),
+            )
+        except Exception as e:  # noqa: BLE001 - 解析できないものは UNKNOWN にする
+            self.failures[key] = f"{type(e).__name__}: {e}"
+            return self.failures[key]
+        self.codes[key] = code
+        return code
 
-        for st in compiled.structure:
+    def _writers_of(self, attr: str) -> list[str]:
+        """同じ名前の属性に代入する場所。"""
+        if attr not in self.writers:
+            self.writers[attr] = attribute_writes(
+                self.target.repo_root, attr, self.target.source_roots
+            )
+        return self.writers[attr]
+
+    def _structure(self, spec: _Diagrams) -> list[Finding]:
+        findings: list[Finding] = []
+        for st in spec.compiled.structure:
             ctx = ObligationContext(st.id, st.id.split("#", 1)[0], st.level, "command_invocation")
             findings.extend(
-                guarded(
+                _guarded(
                     ctx,
                     partial(
                         check_structure,
                         st,
-                        repo_root,
-                        source_roots,
-                        module=stereotypes.get(st.class_name) == "module",
-                        modules=base_bindings.modules,
+                        self.target.repo_root,
+                        self.target.source_roots,
+                        module=spec.stereotypes.get(st.class_name) == "module",
+                        modules=self.target.bindings.modules,
                     ),
                 )
             )
-        for rel in compiled.relations:
+        return findings
+
+    def _relations(self, spec: _Diagrams) -> list[Finding]:
+        findings: list[Finding] = []
+        for rel in spec.compiled.relations:
             ctx = ObligationContext(
                 rel.id, rel.id.split("#", 1)[0], rel.level, "command_invocation"
             )
-            findings.extend(guarded(ctx, partial(relations.check, rel, stereotypes)))
-        for tr in compiled.traces:
-            behavior_id = resolver.behavior(tr.entry_operation)
+            findings.extend(
+                _guarded(ctx, partial(self.relation_checker.check, rel, spec.stereotypes))
+            )
+        return findings
+
+    def _traces(self, spec: _Diagrams) -> list[Finding]:
+        """順序・包含: 入口の操作 → behavior。無ければ UNKNOWN。
+
+        ガードの変数がその behavior の対応（variables）に無ければ UNKNOWN。
+        """
+        findings: list[Finding] = []
+        for tr in spec.compiled.traces:
+            behavior_id = spec.resolver.behavior(tr.entry_operation)
             ctx = ObligationContext(
                 tr.id, behavior_id or tr.id.split("#", 1)[0], tr.level, "command_invocation"
             )
@@ -170,33 +213,42 @@ def uml_findings(
                     )
                 )
                 continue
-            code = code_for(behavior_id, domain, cache_key, bindings, expand)
+            code = self._code_for(spec, behavior_id)
             if isinstance(code, str):
                 findings.append(ctx.unknown(f"振る舞い {behavior_id} を解析できない（{code}）"))
                 continue
             findings.extend(
-                guarded(
+                _guarded(
                     ctx,
                     partial(
                         check_trace,
                         tr,
                         code,
-                        config,
-                        domain=domain,
-                        resolve_operation=resolver.operation,
-                        known_operations=resolver.known_operations([code]),
-                        bound_variables=bound(behavior_id),
+                        self.target.config,
+                        domain=spec.domain,
+                        resolve_operation=spec.resolver.operation,
+                        known_operations=spec.resolver.known_operations([code]),
+                        bound_variables=spec.bound(behavior_id),
                     ),
                 )
             )
-        for sm in compiled.state_machines:
+        return findings
+
+    def _state_machines(self, spec: _Diagrams) -> list[Finding]:
+        """遷移: 入口を持たないので、状態の属性を対応に持つ behavior ごとに検査する。
+
+        属性への代入が無い behavior の VERIFIED は数えない。どの behavior にも代入が無ければ
+        UNKNOWN。
+        """
+        findings: list[Finding] = []
+        for sm in spec.compiled.state_machines:
             writers = 0
-            for behavior_id in sorted(bindings.behaviors):
+            for behavior_id in sorted(spec.bindings.behaviors):
                 ctx = ObligationContext(sm.id, behavior_id, sm.level, "memory_state")
-                if sm.attribute not in bound(behavior_id):
+                if sm.attribute not in spec.bound(behavior_id):
                     # 状態の変数の対応が無い振る舞いは、その属性への代入をイベントにできない。
                     # 同じ名前の属性に代入し得るなら、図に無い遷移を見逃さないよう UNKNOWN にする
-                    where = writers_of(sm.attribute.rsplit(".", 1)[-1])
+                    where = self._writers_of(sm.attribute.rsplit(".", 1)[-1])
                     if where:
                         findings.append(
                             ctx.unknown(
@@ -211,19 +263,19 @@ def uml_findings(
                             )
                         )
                     continue
-                code = code_for(behavior_id, domain, cache_key, bindings, expand)
+                code = self._code_for(spec, behavior_id)
                 if isinstance(code, str):
                     findings.append(ctx.unknown(f"振る舞い {behavior_id} を解析できない（{code}）"))
                     continue
-                result = guarded(
+                result = _guarded(
                     ctx,
                     partial(
                         check_state_machine,
                         sm,
                         code,
-                        config,
-                        domain=domain,
-                        bound_variables=bound(behavior_id),
+                        self.target.config,
+                        domain=spec.domain,
+                        bound_variables=spec.bound(behavior_id),
                     ),
                 )
                 if _writes_attribute(code, sm.attribute):
@@ -241,7 +293,14 @@ def uml_findings(
                         ["状態を変える処理を bindings.yaml の behaviors に対応づける"],
                     )
                 )
-    return by_unit, levels
+        return findings
+
+
+def _guarded(ctx: ObligationContext, check: Callable[[], list[Finding]]) -> list[Finding]:
+    try:
+        return check()
+    except Exception as e:  # noqa: BLE001 - 検査器の例外は UNKNOWN
+        return [ctx.unknown(f"検査器の例外で判定できない（{type(e).__name__}: {e}）")]
 
 
 def implicit_names(
@@ -287,4 +346,4 @@ def _writes_attribute(code: CodeIR, attribute: str) -> bool:
     ) or any(su.target == attribute for path in code.paths for su in path.state_updates)
 
 
-__all__ = ["implicit_names", "uml_findings"]
+__all__ = ["UmlTarget", "implicit_names", "uml_findings"]

@@ -124,7 +124,7 @@ from speclino.services.code_ir_rebase import rebase_snapshot
 from speclino.services.content_hashes import canonical_json, policy_package_hash
 from speclino.services.knowledge_inputs import OperationResolver, SpecUnit, bundle_hash, spec_units
 from speclino.services.llm_policies import ATTEST_ALL_HOW
-from speclino.services.uml_obligations import implicit_names, uml_findings
+from speclino.services.uml_obligations import UmlTarget, implicit_names, uml_findings
 from speclino.spec import (
     ValidationReport,
     content_hash,
@@ -385,17 +385,16 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
             (unit.spec.behavior_id, unit.domain_hash): code
             for unit, code in zip(inputs.units, code_irs, strict=True)
         }
-        uml_by_unit, uml_levels = uml_findings(
-            req.repo_root,
-            req.source_roots,
-            inputs.spec_units,
-            inputs.bindings,
-            inputs.contracts,
-            limits,
-            snapshot,
-            engine_config,
-            codes,
+        target = UmlTarget(
+            repo_root=req.repo_root,
+            source_roots=req.source_roots,
+            bindings=inputs.bindings,
+            contracts=inputs.contracts,
+            limits=limits,
+            snapshot=snapshot,
+            config=engine_config,
         )
+        uml_by_unit, uml_levels = uml_findings(target, inputs.spec_units, codes)
         for name, found in uml_by_unit.items():
             knowledge_findings.extend(found)
             by_unit.setdefault(name, []).extend(found)
