@@ -65,7 +65,7 @@ class _Diagrams:
 
 
 def uml_findings(
-    target: UmlTarget, spec_units: list[SpecUnit], codes: dict[tuple[str, str], CodeIR]
+    target: UmlTarget, spec_units: list[SpecUnit], codes: Mapping[tuple[str, str], CodeIR]
 ) -> tuple[dict[str, list[Finding]], dict[str, RuleLevel]]:
     """UML の義務（構造・関係・順序・遷移）を検査に通す。戻り値は spec（artifact 名）ごと。
 
@@ -99,9 +99,9 @@ def uml_findings(
 class _UmlChecker:
     """1 つの対象に対する図の検査。リポジトリの索引と解析結果を、仕様をまたいで使い回す。"""
 
-    def __init__(self, target: UmlTarget, codes: dict[tuple[str, str], CodeIR]) -> None:
+    def __init__(self, target: UmlTarget, codes: Mapping[tuple[str, str], CodeIR]) -> None:
         self.target = target
-        self.codes = codes
+        self.codes = dict(codes)
         self.failures: dict[tuple[str, str], str] = {}
         self.writers: dict[str, list[str]] = {}
         modules = target.bindings.modules

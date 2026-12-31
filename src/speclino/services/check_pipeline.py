@@ -365,7 +365,7 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
 
     # base があれば先に判定する。head の再利用判定（到達ハッシュ・入力ハッシュの比較）と
     # 意味差分の両方が base の Code IR / Findings を必要とするため
-    base = _Base(*_run_base(req, run_id)) if req.base_root is not None else _Base()
+    base = _run_base(req, run_id) if req.base_root is not None else _Base()
     code = _analyze_code(run, base, override, override_text)
     verdicts = _collect_verdicts(run, base, code)
     findings, diff, base_side = _compare_with_base(run, base, code, verdicts.findings)
@@ -440,9 +440,7 @@ def _analyze_code(
                 _analysis_record(spec.behavior_id, digest, inputs_hash, False, "override")
             )
             continue
-        reused, reason = _decide_reuse(
-            req, spec.behavior_id, digest, inputs_hash, base.result, base.error
-        )
+        reused, reason = _decide_reuse(req, spec.behavior_id, digest, inputs_hash, base)
         if reused:
             code = rebase_snapshot(base_code_by_id[spec.behavior_id], run.snapshot)
         else:
@@ -1243,12 +1241,12 @@ def write_result(result: CheckResult, out_dir: Path) -> dict[str, Path]:
 # ---------------------------------------------------------------------- internals
 
 
-def _run_base(req: CheckRequest, run_id: str) -> tuple[CheckResult | None, str | None]:
+def _run_base(req: CheckRequest, run_id: str) -> _Base:
     """base スナップショットを head と同じ手順（run_check）で判定する。
 
     base は信頼済み（デフォルトブランチ）なので承認の付け替え・削除 Finding・回答による束縛は
     適用せず、base のファイルどおりに判定する（`bindings_patch` も引き継がない）。base 側が
-    判定できない（初回導入で仕様が無い等）ときは (None, 理由) を返し、呼び出し側は head の
+    判定できない（初回導入で仕様が無い等）ときは理由だけを返し、呼び出し側は head の
     判定を意味差分の「追加」として並べ、S41c の再利用判定も行わない。
     """
     assert req.base_root is not None
@@ -1268,9 +1266,9 @@ def _run_base(req: CheckRequest, run_id: str) -> tuple[CheckResult | None, str |
         trusted_sha=req.trusted_sha,
     )
     try:
-        return _run_check(base_req, is_base=True), None
+        return _Base(result=_run_check(base_req, is_base=True))
     except (CheckInputError, EngineInputError, ValidationError, ValueError, OSError) as e:
-        return None, f"{type(e).__name__}: {e}"
+        return _Base(error=f"{type(e).__name__}: {e}")
 
 
 def _inputs_hash(
@@ -1309,23 +1307,22 @@ def _decide_reuse(
     behavior_id: str,
     digest: ReachabilityDigest,
     inputs_hash: str,
-    base_result: CheckResult | None,
-    base_error: str | None,
+    base: _Base,
 ) -> tuple[bool, str]:
     """S41c: base の Code IR を再利用してよいか（到達ハッシュと入力ハッシュの両方が一致するか）。
 
     `bindings_patch`（S32 の回答による束縛）は base 側には適用されないため、束縛が付いた run は
-    安全側に倒して再利用しない。`base_result` が None なのは、base 無し（`req.base_root is
-    None`）か base の解析自体が失敗した（理由は `base_error`）かのどちらか。
+    安全側に倒して再利用しない。`base.result` が None なのは、base 無し（`req.base_root is
+    None`）か base の解析自体が失敗した（理由は `base.error`）かのどちらか。
     """
     if req.bindings_patch:
         return False, "bindings_patch あり"
     if req.base_root is None:
         return False, "base 無し"
-    if base_result is None:
-        return False, f"base の解析が失敗: {base_error}" if base_error else "base の解析が失敗"
+    if base.result is None:
+        return False, f"base の解析が失敗: {base.error}" if base.error else "base の解析が失敗"
     base_analysis = next(
-        (a for a in base_result.manifest.analysis if a.behavior_id == behavior_id), None
+        (a for a in base.result.manifest.analysis if a.behavior_id == behavior_id), None
     )
     if base_analysis is None:
         return False, "base に無い behavior"
