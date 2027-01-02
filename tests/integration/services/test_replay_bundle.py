@@ -40,18 +40,14 @@ class Recorded:
     out: Path
 
 
-async def _record(engine: AsyncEngine, tmp_path: Path) -> Recorded:
-    """examples/orders の仕様とチーム規約（MAKE-001）を承認した bundle で run を記録する。"""
-    slug = f"e2e-rp-{uuid.uuid4().hex[:8]}"
-    repo = f"e2e/{slug}-orders"
-    await register_repo(engine, repo, {"owner1": "owner"}, team=slug)
-    pid = str(await project_id_of(engine, repo))
-    f = async_sessionmaker(engine, expire_on_commit=False)
-    head = make_repo(tmp_path / "head")
+async def approve_orders_knowledge(
+    f: async_sessionmaker[AsyncSession], slug: str, pid: str, root: Path
+) -> None:
+    """root にある仕様とチーム規約（MAKE-001）をワークスペースで承認する。"""
     async with f() as s, s.begin():
         await seed_from_package(s, team=slug, package=_policy(on_missing="violation").package)
         created = await import_specs(
-            s, workspace=slug, project_id=pid, repo_root=head, author="owner1"
+            s, workspace=slug, project_id=pid, repo_root=root, author="owner1"
         )
     async with f() as s:
         draft = await kr.current_draft(s, created[0].artifact_id)
@@ -64,6 +60,17 @@ async def _record(engine: AsyncEngine, tmp_path: Path) -> Recorded:
             expected_hash=draft.content_hash,
             approver="owner1",
         )
+
+
+async def _record(engine: AsyncEngine, tmp_path: Path) -> Recorded:
+    """examples/orders の仕様とチーム規約（MAKE-001）を承認した bundle で run を記録する。"""
+    slug = f"e2e-rp-{uuid.uuid4().hex[:8]}"
+    repo = f"e2e/{slug}-orders"
+    await register_repo(engine, repo, {"owner1": "owner"}, team=slug)
+    pid = str(await project_id_of(engine, repo))
+    f = async_sessionmaker(engine, expire_on_commit=False)
+    head = make_repo(tmp_path / "head")
+    await approve_orders_knowledge(f, slug, pid, head)
     async with f() as s, s.begin():
         bundle = await kr.ensure_bundle(s, slug)
         knowledge = await kr.resolve_for_project(s, bundle, pid)
