@@ -14,17 +14,11 @@ import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import text as sql_text
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from speclino.adapters.github.user_oauth import GitHubUserOAuth
-from speclino.adapters.localgit.local_code_host import LocalCodeHost
-from speclino.adapters.queue.inprocess import InProcessQueue
-from speclino.adapters.storage.fs import FileSystemBlobStore
-from speclino.api.app import create_app
-from speclino.api.deps import AppState
-from speclino.services.review_run_service import ReviewRunConfig, ReviewRunService
 from speclino.settings import Settings
-from tests.integration.services.conftest import register_repo
+from tests.integration.services.conftest import build_state, open_client, register_repo
 
 _DATABASE_URL = os.environ.get("SPECLINO_DATABASE_URL")
 pytestmark = [
@@ -84,22 +78,10 @@ async def ctx(
     )
     fake = FakeGitHub()
     oauth = GitHubUserOAuth("cid", "csecret", transport=httpx.MockTransport(fake.handle))
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    host = LocalCodeHost(repos={})
-    queue = InProcessQueue(lambda rid: None, immediate=False)  # type: ignore[arg-type, return-value]
-    blobs = FileSystemBlobStore(tmp_path / "blobs")
-    service = ReviewRunService(factory, host, queue, blobs, ReviewRunConfig(agent_enabled=False))
     settings = Settings(env="local", role="all", code_host_kind="local", public_url="http://t")
-    state = AppState(settings, engine, factory, host, queue, blobs, service, None, oauth)
-    app = create_app(settings, state)
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
-            base_url="http://t",
-            headers={"X-Dev-User": "owner"},
-        ) as c,
-    ):
+    state = build_state(engine, tmp_path, settings=settings)
+    state.github_user_oauth = oauth
+    async with open_client(state, headers={"X-Dev-User": "owner"}) as c:
         yield c, fake, slug
 
 

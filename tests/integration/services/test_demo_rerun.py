@@ -7,20 +7,14 @@ import uuid
 from datetime import UTC, datetime, time
 from pathlib import Path
 
-import httpx
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from speclino.adapters.localgit.local_code_host import LocalCodeHost
-from speclino.adapters.queue.inprocess import InProcessQueue
-from speclino.adapters.storage.fs import FileSystemBlobStore
-from speclino.api.app import create_app
-from speclino.api.deps import AppState
 from speclino.db.repositories import ReviewRunRepository
 from speclino.services.demo_rerun import TRIGGER_PREFIX
-from speclino.services.review_run_service import ReviewRunConfig, ReviewRunService
 from speclino.settings import Settings
-from tests.integration.services.conftest import register_repo, repo_id_of
+from tests.integration.services.conftest import build_state, open_client, register_repo, repo_id_of
 from tests.integration.services.test_review_run_service import make_demo_repo
 
 _DATABASE_URL = os.environ.get("SPECLINO_DATABASE_URL")
@@ -38,8 +32,6 @@ async def test_rerun_creates_new_run_and_enforces_daily_limit(
     base, head, _ = make_demo_repo(tmp_path / "repo")
     host = LocalCodeHost(repos={repo: tmp_path / "repo"}, repo_ids={repo: repo_id_of(repo)})
     factory = async_sessionmaker(engine, expire_on_commit=False)
-    holder: dict[str, ReviewRunService] = {}
-    queue = InProcessQueue(lambda rid: holder["svc"].execute(rid), immediate=True)
     # 日次カウンタは DB 全体で共有なので、既に残っている本日の再実行数に相対して上限を決める
     async with factory() as session:
         already = await ReviewRunRepository(session).count_since(
@@ -49,15 +41,7 @@ async def test_rerun_creates_new_run_and_enforces_daily_limit(
     settings = Settings(
         env="local", role="all", code_host_kind="local", demo_rerun_limit_per_day=limit
     )
-    blobs = FileSystemBlobStore(tmp_path / "blobs")
-    service = ReviewRunService(factory, host, queue, blobs, ReviewRunConfig(agent_enabled=False))
-    holder["svc"] = service
-    state = AppState(settings, engine, factory, host, queue, blobs, service)
-    app = create_app(settings, state)
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c,
-    ):
+    async with open_client(build_state(engine, tmp_path, host=host, settings=settings)) as c:
         first = await c.post(
             "/api/review-runs",
             json={"repo_full_name": repo, "head_sha": head, "base_sha": base, "pr_number": 9},

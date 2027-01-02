@@ -1,4 +1,4 @@
-"""services 統合テスト共通の fixture（Postgres エンジンと後片付け）。"""
+"""services 統合テスト共通の準備（Postgres エンジンと後片付け、アプリの組み立て）。"""
 
 from __future__ import annotations
 
@@ -7,12 +7,23 @@ import os
 import uuid
 import zlib
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
 
+import httpx
 import pytest_asyncio
 from sqlalchemy import text as sql_text
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
+from speclino.adapters.localgit.local_code_host import LocalCodeHost
+from speclino.adapters.queue.inprocess import InProcessQueue
+from speclino.adapters.storage.fs import FileSystemBlobStore
+from speclino.api.app import create_app
+from speclino.api.deps import AppState
 from speclino.db.models import Base
+from speclino.services.cost_guard import CostGuard
+from speclino.services.review_run_service import ReviewRunConfig, ReviewRunService
+from speclino.settings import Settings
 
 _DATABASE_URL = os.environ.get("SPECLINO_DATABASE_URL")
 
@@ -107,6 +118,44 @@ async def project_id_of(engine: AsyncEngine, repo: str) -> uuid.UUID:
             )
         ).scalar_one()
     return uuid.UUID(str(pid))
+
+
+def build_state(
+    engine: AsyncEngine,
+    tmp_path: Path,
+    *,
+    host: LocalCodeHost | None = None,
+    settings: Settings | None = None,
+    config: ReviewRunConfig | None = None,
+    cost_guard: CostGuard | None = None,
+) -> AppState:
+    """ローカルの部品でアプリの状態を組み立てる。
+
+    enqueue した run はその場で最後まで実行する。既定は、リポジトリもエージェントも無い構成。
+    """
+    host = host or LocalCodeHost(repos={})
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    queue = InProcessQueue(lambda run_id: service.execute(run_id), immediate=True)
+    blobs = FileSystemBlobStore(tmp_path / "blobs")
+    config = config or ReviewRunConfig(agent_enabled=False)
+    service = ReviewRunService(factory, host, queue, blobs, config, cost_guard=cost_guard)
+    settings = settings or Settings(env="local", role="all")
+    return AppState(settings, engine, factory, host, queue, blobs, service)
+
+
+@asynccontextmanager
+async def open_client(
+    state: AppState, base_url: str = "http://t", headers: dict[str, str] | None = None
+) -> AsyncIterator[httpx.AsyncClient]:
+    """state のアプリを起動し、そこにつながる HTTP クライアントを渡す。"""
+    app = create_app(state.settings, state)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url=base_url, headers=headers
+        ) as client,
+    ):
+        yield client
 
 
 @pytest_asyncio.fixture

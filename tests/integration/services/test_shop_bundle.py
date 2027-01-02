@@ -127,15 +127,8 @@ async def test_run_api_returns_the_cleared_ids(engine: AsyncEngine, tmp_path: Pa
     画面は判定ごとの件数と失敗の理由をこの集合で数える。
     """
 
-    import httpx
-
     from speclino.adapters.localgit.local_code_host import LocalCodeHost
-    from speclino.adapters.queue.inprocess import InProcessQueue
-    from speclino.adapters.storage.fs import FileSystemBlobStore
-    from speclino.api.app import create_app
-    from speclino.api.deps import AppState
-    from speclino.services.review_run_service import ReviewRunConfig, ReviewRunService
-    from speclino.settings import Settings
+    from tests.integration.services.conftest import build_state, open_client
 
     slug = f"e2e-shopapi-{uuid.uuid4().hex[:8]}"
     names = Names(
@@ -147,16 +140,8 @@ async def test_run_api_returns_the_cleared_ids(engine: AsyncEngine, tmp_path: Pa
     f = async_sessionmaker(engine, expire_on_commit=False)
     result = await seed(f, repo_dir=tmp_path / "repo", artifact_dir=tmp_path / "blobs", names=names)
     host = LocalCodeHost(repos={names.repo: tmp_path / "repo"})
-    queue = InProcessQueue(lambda _rid: None, immediate=False)  # type: ignore[arg-type, return-value]
-    blobs = FileSystemBlobStore(tmp_path / "blobs")
-    service = ReviewRunService(f, host, queue, blobs, ReviewRunConfig(agent_enabled=False))
-    settings = Settings(env="local", role="all")
-    app = create_app(settings, AppState(settings, engine, f, host, queue, blobs, service))
     judge = {"X-Dev-User": "judge"}
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c,
-    ):
+    async with open_client(build_state(engine, tmp_path, host=host)) as c:
         # cleared は人が確定した REVIEW だけ（seed が main で確定した「指摘なし」）。PR で変わった
         # メッセージは確定し直すまで cleared に入らない（#114）
         for branch, expected in (

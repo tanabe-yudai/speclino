@@ -21,16 +21,11 @@ from mcp.client.streamable_http import streamable_http_client
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from speclino.adapters.llm.scripted import ScriptedJsonLlm
-from speclino.adapters.localgit.local_code_host import LocalCodeHost
-from speclino.adapters.queue.inprocess import InProcessQueue
-from speclino.adapters.storage.fs import FileSystemBlobStore
 from speclino.api.app import create_app
-from speclino.api.deps import AppState
 from speclino.services import sync_tokens
 from speclino.services.cost_guard import CostGuard, InMemoryLedger
-from speclino.services.review_run_service import ReviewRunConfig, ReviewRunService
 from speclino.settings import Settings
-from tests.integration.services.conftest import project_id_of, register_repo
+from tests.integration.services.conftest import build_state, project_id_of, register_repo
 from tests.integration.services.test_mcp_flow import _issue as issue_mcp_token
 from tests.integration.services.test_spec_suggest_routes import (
     TEST_MODEL,
@@ -49,23 +44,16 @@ pytestmark = [
 async def _client(
     engine: AsyncEngine, tmp: Path, token: str, llm: ScriptedJsonLlm, limit: str = "1000000"
 ) -> AsyncIterator[Client]:
-    f = async_sessionmaker(engine, expire_on_commit=False)
-    host = LocalCodeHost(repos={})
-    queue = InProcessQueue(lambda rid: None, immediate=False)  # type: ignore[arg-type,return-value]
-    blobs = FileSystemBlobStore(tmp / "blobs")
-    settings = Settings(env="local", role="all", code_host_kind="local")
     guard = CostGuard(
         InMemoryLedger([]),
         Decimal(limit),
         per_run_limit_usd=Decimal("0"),
         pricing={TEST_MODEL: (Decimal("1"), Decimal("1"))},
     )
-    service = ReviewRunService(
-        f, host, queue, blobs, ReviewRunConfig(agent_enabled=False), cost_guard=guard
-    )
-    app = create_app(
-        settings, AppState(settings, engine, f, host, queue, blobs, service, spec_suggest_llm=llm)
-    )
+    settings = Settings(env="local", role="all", code_host_kind="local")
+    state = build_state(engine, tmp, settings=settings, cost_guard=guard)
+    state.spec_suggest_llm = llm
+    app = create_app(settings, state)
     try:
         async with (
             app.router.lifespan_context(app),

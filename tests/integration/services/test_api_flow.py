@@ -18,20 +18,17 @@ from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from speclino.adapters.localgit.local_code_host import LocalCodeHost
-from speclino.adapters.queue.inprocess import InProcessQueue
-from speclino.adapters.storage.fs import FileSystemBlobStore
-from speclino.api.app import create_app
-from speclino.api.deps import AppState
 from speclino.db.repositories.mcp_tokens import McpTokenRepository
 from speclino.domain.a2a import TokenIdentity
 from speclino.reporter.check_report import COMMENT_MARKER
 from speclino.services import agent_supplements, mcp_tokens
-from speclino.services.review_run_service import ReviewRunConfig, ReviewRunService
 from speclino.settings import Settings
 from speclino.spec import load_spec_ir
 from speclino.spec.spec_validator import rule_content_hash
 from tests.integration.services.conftest import (
+    build_state,
     login_id,
+    open_client,
     register_repo,
     repo_id_of,
     set_project_approvers,
@@ -108,26 +105,8 @@ async def client(
     await register_repo(engine, repo, {"dev": "member", "judge": "member"})
     base, head, head2 = make_demo_repo(tmp_path / "repo")
     host = LocalCodeHost(repos={repo: tmp_path / "repo"}, repo_ids={repo: repo_id_of(repo)})
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    holder: dict[str, ReviewRunService] = {}
-    queue = InProcessQueue(lambda rid: holder["svc"].execute(rid), immediate=True)
     settings = Settings(env="local", role="all", github_webhook_secret=SECRET)
-    service = ReviewRunService(
-        factory,
-        host,
-        queue,
-        FileSystemBlobStore(tmp_path / "blobs"),
-        ReviewRunConfig(agent_enabled=False),
-    )
-    holder["svc"] = service
-    state = AppState(
-        settings, engine, factory, host, queue, FileSystemBlobStore(tmp_path / "blobs"), service
-    )
-    app = create_app(settings, state)
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c,
-    ):
+    async with open_client(build_state(engine, tmp_path, host=host, settings=settings)) as c:
         yield c, repo, base, head, head2, host
 
 

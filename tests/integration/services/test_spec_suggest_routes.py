@@ -18,19 +18,13 @@ import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import text as sql_text
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from speclino.adapters.llm.scripted import ScriptedJsonLlm
-from speclino.adapters.localgit.local_code_host import LocalCodeHost
-from speclino.adapters.queue.inprocess import InProcessQueue
-from speclino.adapters.storage.fs import FileSystemBlobStore
-from speclino.api.app import create_app
 from speclino.api.deps import AppState
 from speclino.db.repositories.cost_ledger import CostLedgerRepository
 from speclino.services.cost_guard import CostGuard, InMemoryLedger
-from speclino.services.review_run_service import ReviewRunConfig, ReviewRunService
-from speclino.settings import Settings
-from tests.integration.services.conftest import register_repo
+from tests.integration.services.conftest import build_state, open_client, register_repo
 from tests.unit.services.suggest_samples import BAD, FULL, RESPONSE
 
 pytestmark = [
@@ -65,11 +59,6 @@ async def _make(engine: AsyncEngine, tmp_path: Path, limit: str | None) -> Async
     other = f"e2e-sgo-{uuid.uuid4().hex[:8]}"
     await register_repo(engine, f"e2e/{slug}", {"owner1": "owner", "member1": "member"}, slug)
     await register_repo(engine, f"e2e/{other}", {"owner9": "owner"}, other)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    host = LocalCodeHost(repos={})
-    queue = InProcessQueue(lambda rid: None, immediate=False)  # type: ignore[arg-type,return-value]
-    blobs = FileSystemBlobStore(tmp_path / "blobs")
-    settings = Settings(env="local", role="all")
     guard = (
         None
         if limit is None
@@ -80,17 +69,11 @@ async def _make(engine: AsyncEngine, tmp_path: Path, limit: str | None) -> Async
             pricing={TEST_MODEL: (Decimal("1"), Decimal("1"))},
         )
     )
-    service = ReviewRunService(
-        factory, host, queue, blobs, ReviewRunConfig(agent_enabled=False), cost_guard=guard
-    )
     llm = scripted_llm()
-    state = AppState(settings, engine, factory, host, queue, blobs, service, spec_suggest_llm=llm)
-    app = create_app(settings, state)
+    state = build_state(engine, tmp_path, cost_guard=guard)
+    state.spec_suggest_llm = llm
     try:
-        async with (
-            app.router.lifespan_context(app),
-            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c,
-        ):
+        async with open_client(state) as c:
             yield Ctx(c, slug, state, llm)
     finally:
         await clear_scripted_ledger(engine)
