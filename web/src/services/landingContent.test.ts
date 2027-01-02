@@ -42,8 +42,8 @@ describe('landingContent', () => {
     }
   })
 
-  it('末尾は招待制の一文', () => {
-    expect(content.INVITE_ONLY).toBe('SpecLino は現在、招待制で提供しています。')
+  it('末尾は、提供の終了と今の使い方の一文', () => {
+    expect(content.SERVICE_ENDED).toBe('作者による SpecLino の提供は 2026 年 12 月に終了しました。CLI もサーバーも、自分の環境で動かせます。')
   })
 
   it('4 値の名前は、画面の判定の名前と同じ', () => {

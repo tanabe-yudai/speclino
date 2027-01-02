@@ -157,7 +157,7 @@ export const TRUST_ITEMS: TrustItem[] = [
   },
 ]
 
-export const INVITE_ONLY = 'SpecLino は現在、招待制で提供しています。'
+export const SERVICE_ENDED = '作者による SpecLino の提供は 2026 年 12 月に終了しました。CLI もサーバーも、自分の環境で動かせます。'
 
 export const REPO_URL = 'https://github.com/tanabe-yudai/speclino'
 

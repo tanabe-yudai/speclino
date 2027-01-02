@@ -11,7 +11,7 @@ import { SampleMcp } from '@/components/landing/SampleMcp'
 import { SamplePrCheck } from '@/components/landing/SamplePrCheck'
 import { SampleRepo } from '@/components/landing/SampleRepo'
 import { SampleSession } from '@/components/landing/SampleSession'
-import { AGENTS_SECTION, HERO, INVITE_ONLY, NAV, OPEN_SOURCE, REPO_URL, STEPS, TRUST, TRUST_ITEMS } from '@/services/landingContent'
+import { AGENTS_SECTION, HERO, NAV, OPEN_SOURCE, REPO_URL, SERVICE_ENDED, STEPS, TRUST, TRUST_ITEMS } from '@/services/landingContent'
 import { landingDecision } from '@/services/landingRoute'
 import type { TrustItem } from '@/types/landing'
 
@@ -108,7 +108,7 @@ export function Landing() {
         </section>
       </main>
       <footer className="space-y-2 py-12 text-center text-sm text-ink-3">
-        <p>{INVITE_ONLY}</p>
+        <p>{SERVICE_ENDED}</p>
         <p>
           <a href={REPO_URL} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 underline-offset-4 hover:text-foreground hover:underline">
             <GitHubMark />
