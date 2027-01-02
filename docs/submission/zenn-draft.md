@@ -18,7 +18,7 @@ published: false
 **SpecLino** は、チームがコーディングエージェントに渡す知識を 1 か所で書いて承認し、MCP で各自のエージェントに配り、
 PR ごとに「承認した仕様どおりに実装されているか」を反例つきで示すサービスです。
 
-- サービス: https://speclino-web-6h5m3svkja-an.a.run.app （招待制）
+- サービス: https://speclino-web-6h5m3svkja-an.a.run.app （招待制。2026 年 12 月に公開を終了しました）
 - デモ動画: https://youtu.be/Ng_zdjhMiyg
 - ソースコード: https://github.com/tanabe-yudai/speclino （AGPL-3.0）
 
@@ -285,7 +285,7 @@ SpecLino 自身も、SpecLino で開発しています。製品の仕様 8 本�
   uv run speclino check --repo . --project examples/orders --head WORKTREE --out build/review
   ```
 
-- **サービス**: https://speclino-web-6h5m3svkja-an.a.run.app は招待制で提供しています
+- **サービス**: https://speclino-web-6h5m3svkja-an.a.run.app は招待制で提供しています（2026 年 12 月に公開を終了しました）
 
 第5回 Agentic AI Hackathon with Google Cloud の審査では、テストアカウントで自分のワークスペースを作り、
 ここに書いた流れを試していただけます（手順は [judge-guide.md](https://github.com/tanabe-yudai/speclino/blob/main/docs/submission/judge-guide.md)）。
