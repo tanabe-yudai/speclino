@@ -70,9 +70,9 @@ jobs:
       # 規約（MAKE-001 / SPEC-FMT-001 / CI-001 / API-ERR-001 ほか）を、**CLI だけで**検査する
       # （pytest 側の selfcheck マーカーのテストも合わせて実行する。`make selfcheck` 参照）。
       #
-      # PR に出る `SpecLino / gate` は同じ判定を本番（Cloud Run）で出すが、あちらは
-      # GCP・DB・GitHub App が生きていることに依存し、エージェントと base 差分も含む。
-      # こちらはリポジトリだけで完結するので、GCP を畳んだ後や clone した人の手元でも動き、
+      # GitHub App が PR に出す `SpecLino / gate` も同じ検査器で判定するが、あちらはサーバーと DB が
+      # 要り、エージェントと base 差分も含む。作者の本番環境は 2026 年 12 月に公開を終えたので、
+      # このリポジトリの PR には出ない。こちらはリポジトリだけで完結し、clone した人の手元でも動き、
       # 「LLM を使わずに決定的解析だけで違反を検出できる」ことの裏付けにもなる。
       - run: make selfcheck
 

@@ -1,5 +1,8 @@
 # 提出フォームの回答（下書き）
 
+> **審査のときの記録です。** SpecLino のサービス（speclino.dev）は 2026 年 12 月に公開を終えたため、デモの URL もテストアカウントも今は使えません。
+> GitHub のデモ PR と動画は今も見られます。
+
 第5回 Agentic AI Hackathon with Google Cloud。フォームの設問が確定したら見出しを合わせる。
 **認証情報はこのファイルに書かない**（フォームにだけ書く）。
 
@@ -50,7 +53,7 @@ Vertex AI（Gemini）＋ Agent Development Kit、Identity Platform、Artifact Re
 | --- | --- |
 | デモ | TODO（本番の web の URL） |
 | リポジトリ | https://github.com/tanabe-yudai/speclino |
-| デモ PR | [#1](https://github.com/tanabe-yudai/speclino/pull/1)・[#2](https://github.com/tanabe-yudai/speclino/pull/2)・[#3](https://github.com/tanabe-yudai/speclino/pull/3)（12/1 まで open） |
+| デモ PR | [#1](https://github.com/tanabe-yudai/speclino/pull/1)・[#2](https://github.com/tanabe-yudai/speclino/pull/2)・[#3](https://github.com/tanabe-yudai/speclino/pull/3) |
 | 動画 | https://youtu.be/Ng_zdjhMiyg |
 | Zenn 記事 | TODO |
 

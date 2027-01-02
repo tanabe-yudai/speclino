@@ -1,6 +1,6 @@
 # 旧デモの題材（`examples/orders`、旧形式の Spec IR）
 
-> **今の本番のデモ PR はこれではない。** 提出のデモは、このリポジトリ自身の UML の仕様（俯瞰の仕様 7 本）に対する
+> **今のデモ PR はこれではない。** 提出のデモは、このリポジトリ自身の UML の仕様（俯瞰の仕様 7 本）に対する
 > 3 本の PR で、中身は各 PR の説明が正本:
 > [#1](https://github.com/tanabe-yudai/speclino/pull/1) デモ1（テストは緑でもゲートの図に違反・反例）、
 > [#2](https://github.com/tanabe-yudai/speclino/pull/2) デモ2（仕様の写しの改変を lock の照合で止める）、

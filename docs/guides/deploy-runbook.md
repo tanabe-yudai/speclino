@@ -1,5 +1,7 @@
 # 本番デプロイ手順（S12 / S13 / S26）
 
+> 作者の本番環境は 2026 年 12 月に公開を終えた。以下は、自分の環境にデプロイするときの手順として残す。
+
 GCP プロジェクトの作成から、Cloud Run への初回デプロイまで。**`terraform apply` と課金に関わる
 操作はユーザーが実行する**（Claude は plan とレビューまで）。
 
@@ -198,7 +200,7 @@ echo "WEBHOOK_SECRET=$WEBHOOK_SECRET"
 | 項目 | 値 |
 | --- | --- |
 | GitHub App name | `SpecLino` |
-| Homepage URL | `<web-url>`（必須。App のページに公開表示される。リポジトリは提出まで private なので web URL にしておく） |
+| Homepage URL | `<web-url>`（必須。App のページに公開表示される。リポジトリが private なら web URL にしておく） |
 | Webhook URL | `<web-url>/webhooks/github` |
 | Webhook secret | 上で作った `$WEBHOOK_SECRET` |
 
@@ -266,7 +268,7 @@ do sleep 20; done
 gcloud sql databases create speclino --instance=speclino-db --project=$P
 gcloud sql users create speclino --instance=speclino-db --project=$P --password="$DB_PASSWORD"
 
-# 平文接続を禁止し、12/1 まで維持する要件のため削除保護を入れる
+# 平文接続を禁止し、誤って消さないよう削除保護を入れる
 gcloud sql instances patch speclino-db --project=$P \
   --ssl-mode=ENCRYPTED_ONLY --deletion-protection --quiet
 
@@ -559,7 +561,7 @@ SpecLino の GitHub App がインストール済みであることを確かめ�
 4. Deploy（マイグレーション 0006 → サービス更新）。3 と順序は問わないが、両方が済むまで登録は 503
 5. 画面から登録を試す: 既に登録済みのリポジトリなら「すでに登録済み」と出る
 
-## 片付け（12/1 以降）
+## 片付け
 
 ```sh
 cd "$REPO/infra/envs/prod" && terraform destroy

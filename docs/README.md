@@ -15,6 +15,6 @@
 | [runbooks/knowledge-registry-cutover.md](runbooks/knowledge-registry-cutover.md) | 知識レジストリへの切り替えの手順 |
 | [guides/github-app-setup.md](guides/github-app-setup.md) | GitHub App の作成と接続 |
 | [guides/deploy-runbook.md](guides/deploy-runbook.md) | GCP への初回デプロイと運用 |
-| [submission/README.md](submission/README.md) | ハッカソンの提出情報と、12/1 までデプロイを維持する予算計画 |
+| [submission/README.md](submission/README.md) | ハッカソンの提出情報と、審査期間の予算計画（記録） |
 
 図の正本は [diagrams/](diagrams/)（`*.mmd`、`make diagrams` で png・svg を作り直す）。
