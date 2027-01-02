@@ -37,7 +37,7 @@ def build_deps(
     if cost_guard is None:
         raise SkillsUnavailable("費用ガードが設定されていないため、A2A のスキルを使えません")
     settings = state.settings
-    model_name = settings.a2a_model or settings.agent_model
+    model_name = settings.effective_a2a_model
     factory = state.session_factory
     context_source = state.context_source or InProcessContextSource(
         factory, state.code_host, state.service.config.resolve_team_policy

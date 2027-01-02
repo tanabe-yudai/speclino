@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { ProjectFilterSelect } from '@/components/app/ProjectFilterSelect'
 import { ErrorState } from '@/components/ErrorState'
 import { LoadingState } from '@/components/LoadingState'
 import { useArtifacts } from '@/hooks/useArtifacts'
@@ -44,21 +45,12 @@ export function SpecBrowser({ slug, project }: { slug: string; project?: Project
         createPath={paths.knowledgeNew(slug, 'spec', repo)}
       >
         {!project && (
-          <label className="flex items-center gap-2 text-sm text-ink-2">
-            リポジトリ
-            <select
-              className="h-8 max-w-[14rem] rounded-md border bg-background px-2 text-sm"
-              value={filter.project ?? ''}
-              onChange={(e) => navigate(listPath({ ...filter, project: e.target.value || null }), { replace: true })}
-            >
-              <option value="">すべて</option>
-              {(projects ?? []).map((p) => (
-                <option key={p.id} value={p.repo_full_name}>
-                  {p.repo_full_name}
-                </option>
-              ))}
-            </select>
-          </label>
+          <ProjectFilterSelect
+            label="リポジトリ"
+            projects={projects}
+            value={filter.project}
+            onChange={(p) => navigate(listPath({ ...filter, project: p }), { replace: true })}
+          />
         )}
       </KnowledgeToolbar>
       {error && <ErrorState message={error} onRetry={retry} />}

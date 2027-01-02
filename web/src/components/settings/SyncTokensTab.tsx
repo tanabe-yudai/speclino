@@ -8,12 +8,12 @@ import { ToneBadge } from '@/components/app/ToneBadge'
 import { ErrorState } from '@/components/ErrorState'
 import { LoadingState } from '@/components/LoadingState'
 import { Button } from '@/components/ui/button'
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { useWorkspaceProjects } from '@/hooks/useWorkspaceProjects'
 import { formatDateTime } from '@/services/format'
 import type { IssuedSyncToken, SyncTokenInfo } from '@/types/syncToken'
+import { RevokeTokenDialog } from './RevokeTokenDialog'
 
 /**
  * `speclino sync` が承認済みの知識を取りに来るためのトークン（S68）。リポジトリ（プロジェクト）ごとに発行する。
@@ -167,22 +167,12 @@ export function SyncTokensTab({ slug, canManage }: { slug: string; canManage: bo
         </ul>
       )}
 
-      <Dialog open={revoking !== null} onOpenChange={(open) => !open && setRevoking(null)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>「{revoking?.name}」を失効させますか？</DialogTitle>
-            <DialogDescription>以後このトークンでは内容を取得できなくなります。元には戻せません。</DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <DialogClose asChild>
-              <Button variant="secondary">やめる</Button>
-            </DialogClose>
-            <Button variant="destructive" onClick={confirmRevoke}>
-              失効させる
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <RevokeTokenDialog
+        token={revoking}
+        consequence="以後このトークンでは内容を取得できなくなります。"
+        onCancel={() => setRevoking(null)}
+        onConfirm={confirmRevoke}
+      />
     </div>
   )
 }

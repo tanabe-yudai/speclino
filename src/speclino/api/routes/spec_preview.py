@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from speclino.api.auth import require_user
+from speclino.api.body import read_limited
 from speclino.api.deps import AppState, get_state
 from speclino.api.errors import api_error, error_responses
 from speclino.domain.domain_spec import DomainSpec
@@ -20,8 +21,6 @@ from speclino.domain.spec_ir import SpecIR
 from speclino.domain.workspace import AuthUser
 from speclino.services.spec_preview import preview
 from speclino.services.workspaces import WorkspaceNotFound, require_member
-
-MAX_BODY_BYTES = 512 * 1024
 
 router = APIRouter(
     prefix="/api/workspaces/{slug}/specs", tags=["knowledge"], responses=error_responses(401, 404)
@@ -34,20 +33,6 @@ class PreviewRequest(BaseModel):
     markdown: str
     domain: DomainSpec | None = None
     legacy_ir: list[SpecIR] = Field(default_factory=list)
-
-
-async def _read_limited(request: Request) -> bytes:
-    declared = request.headers.get("content-length")
-    if declared is not None and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
-        raise api_error(413, "payload_too_large", "本文が大きすぎる（512KB まで）")
-    chunks: list[bytes] = []
-    size = 0
-    async for chunk in request.stream():
-        size += len(chunk)
-        if size > MAX_BODY_BYTES:
-            raise api_error(413, "payload_too_large", "本文が大きすぎる（512KB まで）")
-        chunks.append(chunk)
-    return b"".join(chunks)
 
 
 @router.post(
@@ -72,7 +57,7 @@ async def preview_spec(
             await require_member(s, slug, user.uid)
     except WorkspaceNotFound as e:
         raise api_error(404, "workspace_not_found", "ワークスペースが無い") from e
-    raw = await _read_limited(request)
+    raw = await read_limited(request)
     try:
         body = PreviewRequest.model_validate_json(raw)
     except ValidationError as e:

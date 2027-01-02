@@ -15,10 +15,8 @@
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
-import sys
 from pathlib import Path
 from typing import Any, Literal
 
@@ -28,6 +26,7 @@ from pydantic import BaseModel
 
 from speclino.adapters.llm.gemini_tools import GeminiToolLlm
 from speclino.domain.knowledge_chat import KnowledgeChatKind
+from speclino.eval.llm_report import parse_args, table_cell, write_report
 from speclino.ports.text_llm import TextLlm
 from speclino.services.knowledge_chat import CHAT_OUTPUT_TOKENS
 from speclino.services.knowledge_chat_prompt import build_chat_prompt
@@ -118,11 +117,6 @@ async def run_case(llm: TextLlm, case: DepthCase, mode: Mode) -> DepthOutcome:
     return out
 
 
-def _cell(text: str, limit: int = 80) -> str:
-    one = " ".join(text.split()).replace("|", "\\|")
-    return one if len(one) <= limit else one[: limit - 1] + "…"
-
-
 def render_markdown(model: str, outcomes: list[DepthOutcome]) -> str:
     passed = sum(1 for o in outcomes if o.passed)
     lines = [
@@ -136,7 +130,7 @@ def render_markdown(model: str, outcomes: list[DepthOutcome]) -> str:
     for o in outcomes:
         expect = "質問" if o.expect == "questions" else "提案"
         result = "合格" if o.passed else f"不合格{f'（{o.error}）' if o.error else ''}"
-        first = _cell(o.questions[0]) if o.questions else ""
+        first = table_cell(o.questions[0]) if o.questions else ""
         lines.append(
             f"| {o.id} | {o.title} | {_MODE_LABELS[o.mode]} | {expect} | {len(o.questions)} 問 | "
             f"{'あり' if o.proposed else 'なし'} | {result} | {first} |"
@@ -149,26 +143,18 @@ async def run_all(llm: TextLlm, cases: list[DepthCase]) -> list[DepthOutcome]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="知識のチャットの深掘りを実 Gemini で評価する（費用がかかる）"
+    args = parse_args(
+        "知識のチャットの深掘りを実 Gemini で評価する（費用がかかる）", DEFAULT_CASES, argv
     )
-    parser.add_argument("--cases", type=Path, default=DEFAULT_CASES)
-    parser.add_argument("--out", type=Path, default=None)
-    parser.add_argument("--model", default=None, help="既定は設定の chat_model（会話と同じ）")
-    args = parser.parse_args(argv)
     settings = Settings()
-    model = args.model or settings.chat_model or settings.a2a_model or settings.agent_model
+    model = args.model or settings.effective_chat_model
     llm = GeminiToolLlm(
         model,
         max_output_tokens=CHAT_OUTPUT_TOKENS,
         thinking_level=_THINKING_LEVELS[settings.chat_thinking_level],
     )
     outcomes = asyncio.run(run_all(llm, load_cases(args.cases)))
-    md = render_markdown(model, outcomes)
-    if args.out:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
-    sys.stdout.write(md)
+    write_report(render_markdown(model, outcomes), args.out)
     return 0 if all(o.passed for o in outcomes) else 1
 
 

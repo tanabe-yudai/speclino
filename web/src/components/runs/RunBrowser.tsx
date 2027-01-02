@@ -1,5 +1,6 @@
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { Panel } from '@/components/app/Panel'
+import { ProjectFilterSelect } from '@/components/app/ProjectFilterSelect'
 import { RunRow } from '@/components/app/RunRow'
 import { ErrorState } from '@/components/ErrorState'
 import { LoadingState } from '@/components/LoadingState'
@@ -40,21 +41,12 @@ export function RunBrowser({ slug, project }: { slug: string; project?: ProjectS
           ]}
         />
         {!project && (
-          <label className="flex items-center gap-2 text-sm text-ink-2">
-            プロジェクト
-            <select
-              className="h-8 max-w-[14rem] rounded-md border bg-background px-2 text-sm"
-              value={filter.project ?? ''}
-              onChange={(e) => navigate(listPath({ ...filter, project: e.target.value || null }), { replace: true })}
-            >
-              <option value="">すべて</option>
-              {(projects ?? []).map((p) => (
-                <option key={p.id} value={p.repo_full_name}>
-                  {p.repo_full_name}
-                </option>
-              ))}
-            </select>
-          </label>
+          <ProjectFilterSelect
+            label="プロジェクト"
+            projects={projects}
+            value={filter.project}
+            onChange={(p) => navigate(listPath({ ...filter, project: p }), { replace: true })}
+          />
         )}
       </div>
       {error && <ErrorState message={error} onRetry={retry} />}

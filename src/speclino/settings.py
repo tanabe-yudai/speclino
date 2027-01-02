@@ -92,6 +92,16 @@ class Settings(BaseSettings):
     # `speclino signing-key-id` で確かめる。lock の期限（30 日）が過ぎたら外してよい
     bundle_signing_keys_old: str | None = None
 
+    @property
+    def effective_a2a_model(self) -> str:
+        """A2A の議論役と、AI の書き換え提案が使うモデル。"""
+        return self.a2a_model or self.agent_model
+
+    @property
+    def effective_chat_model(self) -> str:
+        """対話による知識の作成が使うモデル。"""
+        return self.chat_model or self.effective_a2a_model
+
     def llm_model_ids(self) -> tuple[str, ...]:
         """設定にある LLM のモデル ID（重複なし）。LLM の出力に漏れていないかの照合に使う。"""
         ids = (
