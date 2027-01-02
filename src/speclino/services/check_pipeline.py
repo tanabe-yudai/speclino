@@ -45,10 +45,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
-from functools import partial
 from pathlib import Path
 from typing import Literal, cast
 from uuid import uuid4
@@ -61,8 +59,7 @@ from speclino import __version__
 from speclino.analysis.limits import DEFAULT_LIMITS, clamp
 from speclino.analysis.path_analyzer import ANALYZER_VERSION, analyze_repo
 from speclino.analysis.reachability import attribute_writes, reachable_source_hash
-from speclino.analysis.relation_check import RelationChecker
-from speclino.analysis.structure_check import SymbolLocator, check_structure
+from speclino.analysis.structure_check import SymbolLocator
 from speclino.conformance.diagram_scope import (
     ElementKind,
     narrow,
@@ -83,22 +80,15 @@ from speclino.conformance.expected import (
     uml_coverage,
 )
 from speclino.conformance.gate import DEFAULT_FAIL_ON, GatePolicy, GateResult, aggregate_gate
-from speclino.conformance.obligation import ObligationContext
 from speclino.conformance.reasons import finding_id
 from speclino.conformance.semantic_diff import DiffSide, annotate_findings, semantic_diff
-from speclino.conformance.state_check import check_state_machine
-from speclino.conformance.trace_check import check_trace
 from speclino.domain.assessment import Attestation
 from speclino.domain.bindings import Bindings, OperationContract
 from speclino.domain.code_ir import (
     AnalysisLimits,
     CodeIR,
-    Event,
     ReachabilityDigest,
-    StateUpdate,
-    UnknownCause,
 )
-from speclino.domain.code_ir import Path as CodePath
 from speclino.domain.common import SnapshotRef, SourceRef
 from speclino.domain.domain_spec import DomainSpec
 from speclino.domain.finding import (
@@ -121,17 +111,20 @@ from speclino.domain.run import (
 )
 from speclino.domain.semantic_diff import SemanticDiff
 from speclino.domain.spec_ir import RuleLevel, SpecIR
-from speclino.domain.uml import CallLabel, CompiledSpec
 from speclino.frontend.python.index import RepoIndex
 from speclino.reporter.json_out import write_artifacts
+from speclino.services import knowledge_sync
 from speclino.services.attestations import (
     CONFIG_CHANGE_REQUIREMENT_ID,
     applied_attestations,
     apply_attestations,
     self_attested_ids,
 )
+from speclino.services.code_ir_rebase import rebase_snapshot
+from speclino.services.content_hashes import canonical_json, policy_package_hash
 from speclino.services.knowledge_inputs import OperationResolver, SpecUnit, bundle_hash, spec_units
 from speclino.services.llm_policies import ATTEST_ALL_HOW
+from speclino.services.uml_obligations import UmlTarget, implicit_names, uml_findings
 from speclino.spec import (
     ValidationReport,
     content_hash,
@@ -143,7 +136,6 @@ from speclino.spec import (
     validate_spec_ir,
 )
 from speclino.spec.uml import compile_spec
-from speclino.spec.uml.compile import check_domain
 from speclino.verifiers.base import Snapshot
 from speclino.verifiers.catalog import policy_registry
 from speclino.verifiers.exceptions import load_policy_exceptions
@@ -279,19 +271,135 @@ class _Inputs:
     spec_units: list[SpecUnit] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class _Run:
+    """1 回の判定（head または base）を通して変わらない前提。"""
+
+    req: CheckRequest
+    is_base: bool
+    run_id: str
+    created_at: datetime
+    limits: AnalysisLimits
+    snapshot: SnapshotRef
+    inputs: _Inputs
+
+    @property
+    def project_dir(self) -> Path:
+        return self.req.resolved_project_dir
+
+    @property
+    def config_dir(self) -> Path | None:
+        """規約の定義と免除を読む場所。
+
+        bundle の run は信頼側（worker が取ったデフォルトブランチ）から読む。信頼側が無ければ
+        読まない（None）。検査の対象は head。
+        """
+        return self.req.trusted_root if self.req.knowledge is not None else self.project_dir
+
+    @property
+    def local_specs(self) -> bool:
+        return self.req.knowledge is None and self.req.spec_dir is not None
+
+    @property
+    def team_policy(self) -> PolicyRevision | None:
+        knowledge = self.req.knowledge
+        return knowledge.policy if knowledge is not None else self.req.team_policy
+
+    @property
+    def spec_irs(self) -> list[SpecIR]:
+        return [u.spec for u in self.inputs.units]
+
+
+@dataclass(frozen=True)
+class _Base:
+    """先に判定した base。無い・失敗したときは result が None。"""
+
+    result: CheckResult | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class _Code:
+    """`_Inputs.units` と同じ並びの Code IR と、増分解析の記録。"""
+
+    code_irs: list[CodeIR]
+    records: list[BehaviorAnalysis]
+    override_text: str | None
+
+
+@dataclass(frozen=True)
+class _Verdicts:
+    """旧形式・図・規約の判定をまとめたもの（免除と確定の適用前）。"""
+
+    findings: Findings
+    levels: dict[str, RuleLevel]
+    policy: _PolicyRunResult
+    expected: list[str]
+
+
+@dataclass(frozen=True)
+class _Gated:
+    """免除と人の確定を当てたゲートの結果。"""
+
+    findings: Findings
+    gate: GateResult
+    fail_on: tuple[Verdict, ...]
+    today: date
+    waivers: list[Waiver]
+    waived: frozenset[str]
+    cleared: frozenset[str]
+
+
 def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
-    project_dir = req.resolved_project_dir
     limits = clamp(req.limits)
     created_at = req.now or datetime.now(UTC)
-    knowledge = req.knowledge
-    local_specs = knowledge is None and req.spec_dir is not None
-    if knowledge is not None:
-        inputs = _bundle_inputs(req, project_dir, knowledge)
-    elif local_specs:
+    inputs = _load_inputs(req)
+    snapshot = SnapshotRef(
+        snapshot_id=req.head_sha,
+        repository=str(req.repo_root),
+        commit=None if req.head_sha == "WORKTREE" else req.head_sha,
+    )
+    override, override_text = _load_override(req.code_ir_override, [u.spec for u in inputs.units])
+    run_id = req.run_id or str(uuid4())
+    run = _Run(req, is_base, run_id, created_at, limits, snapshot, inputs)
+
+    # base があれば先に判定する。head の再利用判定（到達ハッシュ・入力ハッシュの比較）と
+    # 意味差分の両方が base の Code IR / Findings を必要とするため
+    base = _run_base(req, run_id) if req.base_root is not None else _Base()
+    code = _analyze_code(run, base, override, override_text)
+    verdicts = _collect_verdicts(run, base, code)
+    findings, diff, base_side = _compare_with_base(run, base, code, verdicts.findings)
+    gated = _decide_gate(run, verdicts, findings)
+    return CheckResult(
+        manifest=_run_manifest(run, code, verdicts, gated),
+        spec_irs=run.spec_irs,
+        code_irs=code.code_irs,
+        findings=gated.findings,
+        gate=gated.gate,
+        validation=inputs.validations,
+        policy_findings=verdicts.policy.findings,
+        gate_levels=verdicts.levels,
+        waived_finding_ids=gated.waived,
+        cleared_finding_ids=gated.cleared,
+        waivers=gated.waivers,
+        domain=inputs.domain,
+        bindings=inputs.bindings,
+        contracts=inputs.contracts,
+        semantic_diff=diff,
+        base_side=base_side,
+        base_error=base.error,
+    )
+
+
+def _load_inputs(req: CheckRequest) -> _Inputs:
+    """仕様・対応・契約を読む。Spec IR の検証エラーは `CheckInputError`。"""
+    project_dir = req.resolved_project_dir
+    if req.knowledge is not None:
+        inputs = _bundle_inputs(req, project_dir, req.knowledge)
+    elif req.spec_dir is not None:
         inputs = _local_spec_inputs(req, project_dir)
     else:
         inputs = _git_inputs(req, project_dir)
-
     error_messages = [
         f"{report.spec.behavior_id}: [{d.code}] {d.rule_id or '-'} {d.path or ''} {d.message}"
         for report in inputs.validations
@@ -299,36 +407,27 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
     ]
     if error_messages:
         raise CheckInputError("Spec IR の検証エラー:\n" + "\n".join(error_messages))
+    return inputs
 
-    snapshot = SnapshotRef(
-        snapshot_id=req.head_sha,
-        repository=str(req.repo_root),
-        commit=None if req.head_sha == "WORKTREE" else req.head_sha,
-    )
-    spec_irs = [u.spec for u in inputs.units]
-    bindings, contracts = inputs.bindings, inputs.contracts
 
-    override, override_text = _load_override(req.code_ir_override, spec_irs)
-    run_id = req.run_id or str(uuid4())
-
-    # S28/S41c: base があれば先に判定する。head の再利用判定（到達ハッシュ・入力ハッシュの
-    # 比較）と意味差分の両方が base の Code IR / Findings を必要とするため
-    base_result: CheckResult | None = None
-    base_error: str | None = None
-    if req.base_root is not None:
-        base_result, base_error = _run_base(req, run_id)
-    # 再利用時に実際の Code IR を取り出す索引（判定自体は _decide_reuse が base_result を見る）
+def _analyze_code(
+    run: _Run, base: _Base, override: CodeIR | None, override_text: str | None
+) -> _Code:
+    """旧形式の仕様ごとに Code IR を用意する（手書きの指定 → base の再利用 → 解析の順）。"""
+    req, inputs = run.req, run.inputs
+    # 再利用時に実際の Code IR を取り出す索引（判定自体は _decide_reuse が base の結果を見る）
     base_code_by_id = (
-        {c.behavior_id: c for c in base_result.code_irs} if base_result is not None else {}
+        {c.behavior_id: c for c in base.result.code_irs} if base.result is not None else {}
     )
-
     code_irs: list[CodeIR] = []
     analysis_records: list[BehaviorAnalysis] = []
     for unit in inputs.units:
         spec = unit.spec
         # 到達関数群のハッシュは override 時も含め常に計算する（再利用の判定材料にしないときも
         # manifest に残し、「解析していない」ことを隠さない）
-        digest = reachable_source_hash(req.repo_root, spec.behavior_id, bindings, req.source_roots)
+        digest = reachable_source_hash(
+            req.repo_root, spec.behavior_id, inputs.bindings, req.source_roots
+        )
         inputs_hash = _inputs_hash(
             rules_content_hash(spec.rules),
             unit.domain_hash,
@@ -341,46 +440,48 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
                 _analysis_record(spec.behavior_id, digest, inputs_hash, False, "override")
             )
             continue
-        reused, reason = _decide_reuse(
-            req, spec.behavior_id, digest, inputs_hash, base_result, base_error
-        )
+        reused, reason = _decide_reuse(req, spec.behavior_id, digest, inputs_hash, base)
         if reused:
-            code = _rebase_snapshot(base_code_by_id[spec.behavior_id], snapshot)
+            code = rebase_snapshot(base_code_by_id[spec.behavior_id], run.snapshot)
         else:
             code = analyze_repo(
                 req.repo_root,
                 spec.behavior_id,
                 unit.domain,
-                bindings,
-                contracts,
-                limits,
-                snapshot,
+                inputs.bindings,
+                inputs.contracts,
+                run.limits,
+                run.snapshot,
                 req.source_roots,
             )
         code_irs.append(code)
         analysis_records.append(
             _analysis_record(spec.behavior_id, digest, inputs_hash, reused, reason)
         )
+    return _Code(code_irs, analysis_records, override_text)
 
-    engine_config = EngineConfig(solver_timeout_ms=limits.solver_timeout_ms)
+
+def _collect_verdicts(run: _Run, base: _Base, code_result: _Code) -> _Verdicts:
+    """旧形式の仕様・規約・図の義務を判定し、1 つの Findings にまとめる。"""
+    req, inputs, knowledge = run.req, run.inputs, run.req.knowledge
+    code_irs = code_result.code_irs
+    engine_config = EngineConfig(solver_timeout_ms=run.limits.solver_timeout_ms)
     # 再利用した Code IR でも findings は必ず作り直す（finding id の安定と判定の決定性のため。
     # 省くのは analyze_repo（静的解析）だけ）
     findings_parts = [
-        evaluate(unit.spec, code, unit.domain, engine_config, run_id)
+        evaluate(unit.spec, code, unit.domain, engine_config, run.run_id)
         for unit, code in zip(inputs.units, code_irs, strict=True)
     ]
-    combined = _merge_findings(findings_parts, run_id)
-    levels: dict[str, RuleLevel] = {rule.id: rule.level for spec in spec_irs for rule in spec.rules}
+    combined = _merge_findings(findings_parts, run.run_id)
+    levels: dict[str, RuleLevel] = {
+        rule.id: rule.level for spec in run.spec_irs for rule in spec.rules
+    }
 
-    team_policy = knowledge.policy if knowledge is not None else req.team_policy
-    # bundle の run は規約の定義・免除を信頼側（worker が取ったデフォルトブランチ）から読む。
-    # 信頼側が無ければ読まない（None）。検査の対象は head
-    config_dir: Path | None = req.trusted_root if knowledge is not None else project_dir
     policy_result = _run_policies(
-        project_dir,
-        team_policy,
+        run.project_dir,
+        run.team_policy,
         tolerate_errors=knowledge is not None,
-        config_dir=config_dir,
+        config_dir=run.config_dir,
         llm_findings=req.llm_findings,
     )
     knowledge_findings: list[Finding] = []
@@ -388,30 +489,41 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
     for unit, part in zip(inputs.units, findings_parts, strict=True):
         if unit.unit_name is not None:
             by_unit.setdefault(unit.unit_name, []).extend(part.findings)
-    if knowledge is not None or local_specs:
+    if knowledge is not None or run.local_specs:
         codes = {
             (unit.spec.behavior_id, unit.domain_hash): code
             for unit, code in zip(inputs.units, code_irs, strict=True)
         }
-        uml_by_unit, uml_levels = _uml_findings(req, inputs, limits, snapshot, engine_config, codes)
+        target = UmlTarget(
+            repo_root=req.repo_root,
+            source_roots=req.source_roots,
+            bindings=inputs.bindings,
+            contracts=inputs.contracts,
+            limits=run.limits,
+            snapshot=run.snapshot,
+            config=engine_config,
+        )
+        uml_by_unit, uml_levels = uml_findings(target, inputs.spec_units, codes)
         for name, found in uml_by_unit.items():
             knowledge_findings.extend(found)
             by_unit.setdefault(name, []).extend(found)
         levels.update(uml_levels)
-        if local_specs:
+        if run.local_specs:
             notices = _no_requirement_notices(inputs)
             knowledge_findings.extend(notices)
             levels.update({f.requirement_id: "advisory" for f in notices})
-        elif knowledge is not None and not is_base:
-            knowledge_findings.append(_lock_finding(req, knowledge, created_at))
-            dirs = [project_dir] if config_dir is None else [project_dir, config_dir]
+        elif knowledge is not None and not run.is_base:
+            knowledge_findings.append(_lock_finding(req, knowledge, run.created_at))
+            dirs = (
+                [run.project_dir] if run.config_dir is None else [run.project_dir, run.config_dir]
+            )
             notice = _git_specs_notice(dirs, inputs)
             if notice is not None:
                 knowledge_findings.append(notice)
-            changed = _config_change_notice(project_dir, config_dir)
+            changed = _config_change_notice(run.project_dir, run.config_dir)
             if changed is not None:
                 knowledge_findings.append(changed)
-            scope_changes = _scope_change_findings(knowledge, inputs, base_result, req.head_sha)
+            scope_changes = _scope_change_findings(knowledge, inputs, base.result, req.head_sha)
             knowledge_findings.extend(f for f, _ in scope_changes)
             levels.update({f.requirement_id: lv for f, lv in scope_changes})
     combined = _with_extra_findings(
@@ -422,38 +534,50 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
     expected: list[str] = []
     if knowledge is not None:
         combined, expected = _fill_expected(
-            combined, inputs, policy_result, levels, is_base, by_unit
+            combined, inputs, policy_result, levels, run.is_base, by_unit
         )
-    elif local_specs:
+    elif run.local_specs:
         combined, expected = _fill_spec_expected(combined, inputs, by_unit)
         expected = list(dict.fromkeys(expected))
 
     combined = _with_uml_coverage(combined, inputs, by_unit)
+    return _Verdicts(combined, levels, policy_result, expected)
 
-    # S28: base の判定と Finding 同士を突き合わせる（head を base 仕様に照合しない）
-    diff: SemanticDiff | None = None
-    base_side: DiffSide | None = None
-    if req.base_root is not None:
-        base_side = (
-            DiffSide(req.base_sha, base_result.spec_irs, base_result.code_irs, base_result.findings)
-            if base_result is not None
-            else None
-        )
-        head_side = DiffSide(req.head_sha, spec_irs, code_irs, combined)
-        diff = semantic_diff(base_side, head_side, base_error)
-        combined = annotate_findings(combined, diff)
 
+def _compare_with_base(
+    run: _Run, base: _Base, code: _Code, findings: Findings
+) -> tuple[Findings, SemanticDiff | None, DiffSide | None]:
+    """base の判定と Finding 同士を突き合わせる（head を base 仕様に照合しない）。"""
+    req = run.req
+    if req.base_root is None:
+        return findings, None, None
+    result = base.result
+    base_side = (
+        DiffSide(req.base_sha, result.spec_irs, result.code_irs, result.findings)
+        if result is not None
+        else None
+    )
+    head_side = DiffSide(req.head_sha, run.spec_irs, code.code_irs, findings)
+    diff = semantic_diff(base_side, head_side, base.error)
+    return annotate_findings(findings, diff), diff, base_side
+
+
+def _decide_gate(run: _Run, verdicts: _Verdicts, combined: Findings) -> _Gated:
+    """免除と人の確定を当てて、ゲートを決める。"""
+    req = run.req
     fail_on = req.fail_on or DEFAULT_FAIL_ON
     # 例外（免除）: 有効期限内で対象が一致する VIOLATED だけ。適合には書き換えず別記する（AC-009）。
     # exceptions_allowed=False のルール（チーム規約 + プロジェクト固有の規約の両方）は
-    # policy_result.rules_by_id に載っているので、対象・期限が一致していても免除しない。
+    # verdicts.policy.rules_by_id に載っているので、対象・期限が一致していても免除しない。
     exceptions = (
-        _load_exceptions(config_dir) if config_dir is not None else PolicyExceptions(exceptions=[])
+        _load_exceptions(run.config_dir)
+        if run.config_dir is not None
+        else PolicyExceptions(exceptions=[])
     )
     today = req.today or date.today()
-    waivers = waivers_for(combined, exceptions, today, policy_result.rules_by_id)
+    waivers = waivers_for(combined, exceptions, today, verdicts.policy.rules_by_id)
     waived = frozenset(w.finding_id for w in waivers)
-    rejected = rejected_exceptions_for(combined, exceptions, today, policy_result.rules_by_id)
+    rejected = rejected_exceptions_for(combined, exceptions, today, verdicts.policy.rules_by_id)
     combined = _annotate_rejected_waivers(combined, rejected)
     # S70: attested の確定が一致する REVIEW は阻止しない（verdict は REVIEW のまま。確定は
     # manifest に残す）。LLM 支援の「指摘なし」も人の確定までは阻止する（#114 のユーザー判断）
@@ -461,18 +585,23 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
     cleared = apply_attestations(combined, attestations)
     gate = replace(
         aggregate_gate(
-            combined, levels, GatePolicy(fail_on=fail_on, mode=req.mode), waived, cleared
+            combined, verdicts.levels, GatePolicy(fail_on=fail_on, mode=req.mode), waived, cleared
         ),
         self_attested_ids=self_attested_ids(combined, attestations, True),
         self_attest_unverified_ids=self_attested_ids(combined, attestations, None),
     )
+    return _Gated(combined, gate, fail_on, today, waivers, waived, cleared)
 
+
+def _run_manifest(run: _Run, code: _Code, verdicts: _Verdicts, gated: _Gated) -> RunManifest:
+    """入力ハッシュ・版・上限・増分解析の記録。"""
+    req, inputs, knowledge = run.req, run.inputs, run.req.knowledge
     compiled_versions = sorted(
         {u.compiled.parser_version for u in inputs.spec_units if u.compiled is not None}
     )
-    manifest = RunManifest(
-        run_id=run_id,
-        created_at=created_at,
+    return RunManifest(
+        run_id=run.run_id,
+        created_at=run.created_at,
         inputs=RunInputs(
             repository=str(req.repo_root),
             head_commit=req.head_sha,
@@ -482,9 +611,11 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
             bindings_hash=inputs.bindings_hash,
             domain_hash=inputs.domain_hash,
             contracts_hash=inputs.contracts_hash,
-            policy_hash=_combined_hash(policy_result.texts),
-            team_policy_hash=policy_result.team_policy_hash,
-            code_ir_hash=content_hash(override_text) if override_text is not None else None,
+            policy_hash=_combined_hash(verdicts.policy.texts),
+            team_policy_hash=verdicts.policy.team_policy_hash,
+            code_ir_hash=content_hash(code.override_text)
+            if code.override_text is not None
+            else None,
         ),
         versions=RunVersions(
             speclino=__version__,
@@ -492,16 +623,16 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
             engine=ENGINE_VERSION,
             solver=z3.get_version_string(),
         ),
-        limits=limits,
-        fail_on=list(fail_on),
+        limits=run.limits,
+        fail_on=list(gated.fail_on),
         mode=req.mode,
-        policy_team=team_policy.team if team_policy is not None else None,
-        policy_revision=team_policy.revision if team_policy is not None else None,
-        analysis=analysis_records,
+        policy_team=run.team_policy.team if run.team_policy is not None else None,
+        policy_revision=run.team_policy.revision if run.team_policy is not None else None,
+        analysis=code.records,
         bundle_generation=knowledge.bundle.generation if knowledge is not None else None,
         bundle_hash=bundle_hash(knowledge.bundle) if knowledge is not None else None,
         uml_parser_version=",".join(compiled_versions) or None,
-        expected_requirement_ids=expected,
+        expected_requirement_ids=verdicts.expected,
         out_of_scope_diagrams=[
             OutOfScopeDiagram(spec=u.name, diagram_id=d)
             for u in inputs.spec_units
@@ -509,30 +640,10 @@ def _run_check(req: CheckRequest, *, is_base: bool) -> CheckResult:
         ],
         trusted_commit=req.trusted_sha if knowledge is not None and req.trusted_root else None,
         source_roots=list(req.source_roots),
-        today=today,
+        today=gated.today,
         bindings_patch=dict(req.bindings_patch or {}),
         llm_assessment_keys=sorted(set(req.llm_assessment_keys)),
-        attestations=applied_attestations(combined, attestations),
-    )
-
-    return CheckResult(
-        manifest=manifest,
-        spec_irs=spec_irs,
-        code_irs=code_irs,
-        findings=combined,
-        gate=gate,
-        validation=inputs.validations,
-        policy_findings=policy_result.findings,
-        gate_levels=levels,
-        waived_finding_ids=waived,
-        cleared_finding_ids=cleared,
-        waivers=waivers,
-        domain=inputs.domain,
-        bindings=bindings,
-        contracts=contracts,
-        semantic_diff=diff,
-        base_side=base_side,
-        base_error=base_error,
+        attestations=applied_attestations(gated.findings, list(req.attestations)),
     )
 
 
@@ -627,7 +738,7 @@ def _local_spec_inputs(req: CheckRequest, project_dir: Path) -> _Inputs:
             problems.append(f"{path.name}: {detail}")
             continue
         inputs.spec_markdown_texts.append(markdown)
-        inputs.spec_ir_texts.append(_canonical(result.compiled.model_dump(mode="json")))
+        inputs.spec_ir_texts.append(canonical_json(result.compiled.model_dump(mode="json")))
         inputs.spec_units.append(
             SpecUnit(
                 name=path.stem,
@@ -672,10 +783,6 @@ def _no_requirement_notices(inputs: _Inputs) -> list[Finding]:
             )
         )
     return out
-
-
-def _canonical(data: object) -> str:
-    return json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
 def _read_bindings(config_dir: Path) -> tuple[str | None, Bindings]:
@@ -723,12 +830,12 @@ def _bundle_inputs(req: CheckRequest, project_dir: Path, knowledge: ResolvedKnow
     for unit in units:
         inputs.spec_markdown_texts.append(unit.markdown)
         if unit.compiled is None:
-            continue  # _uml_findings が UNKNOWN にする
+            continue  # uml_findings が UNKNOWN にする
         domain = unit.domain or DomainSpec()
-        domain_text = _canonical(domain.model_dump(mode="json"))
+        domain_text = canonical_json(domain.model_dump(mode="json"))
         domain_hash = content_hash(domain_text)
         domain_texts[domain_text] = domain
-        inputs.spec_ir_texts.append(_canonical(unit.compiled.model_dump(mode="json")))
+        inputs.spec_ir_texts.append(canonical_json(unit.compiled.model_dump(mode="json")))
         if config_dir is None:
             continue  # 信頼できる対応が無いので旧形式は判定しない（_fill_expected が UNKNOWN）
         for spec in unit.compiled.legacy:
@@ -824,7 +931,7 @@ def _scoped_units(req: CheckRequest, bindings: Bindings, units: list[SpecUnit]) 
         if not unit.workspace_wide or compiled is None:
             out.append(unit)
             continue
-        resolver = OperationResolver(bindings, _implicit_names(compiled, bindings, locator, index))
+        resolver = OperationResolver(bindings, implicit_names(compiled, bindings, locator, index))
 
         def resolves(kind: ElementKind, name: str, resolver: OperationResolver = resolver) -> bool:
             if kind in ("class", "module"):
@@ -842,266 +949,8 @@ def _scoped_units(req: CheckRequest, bindings: Bindings, units: list[SpecUnit]) 
     return out
 
 
-def _uml_findings(
-    req: CheckRequest,
-    inputs: _Inputs,
-    limits: AnalysisLimits,
-    snapshot: SnapshotRef,
-    config: EngineConfig,
-    codes: dict[tuple[str, str], CodeIR],
-) -> tuple[dict[str, list[Finding]], dict[str, RuleLevel]]:
-    """UML の義務（構造・順序・包含・遷移）を S64 の検査に通す。戻り値は spec（artifact 名）ごと。
-
-    - 型環境は仕様の domain にクラス図の列挙・属性の変数を足したもの（`check_domain`）
-    - 図の操作・入口は bindings、無ければ名前の一致で見つけたコードの関数（`_implicit_names`）に写す
-    - 順序・包含: 入口の操作 → behavior（`OperationResolver.behavior`）。無ければ UNKNOWN。
-      ガードの変数がその behavior の対応（variables）に無ければ UNKNOWN
-    - 遷移: 入口を持たないので、状態の属性を対応（variables）に持つ behavior の Code IR で検査する
-      （behavior ごと）。属性への代入が無い behavior の VERIFIED は数えない。どの behavior にも
-      代入が無ければ UNKNOWN
-    - Code IR は (behavior, domain, 名前の一致の対応) ごとに 1 回だけ作る。解析の例外はその義務を
-      UNKNOWN にする
-    - 検査器の例外も UNKNOWN（黙って落とさない。偽の VERIFIED にしない）
-    """
-    by_unit: dict[str, list[Finding]] = {}
-    levels: dict[str, RuleLevel] = {}
-    failures: dict[tuple[str, str], str] = {}
-    locator = SymbolLocator(req.repo_root, req.source_roots, inputs.bindings.modules)
-    relations = RelationChecker(req.repo_root, req.source_roots, inputs.bindings.modules)
-    index = RepoIndex(req.repo_root, req.source_roots)
-
-    def code_for(
-        behavior_id: str,
-        domain: DomainSpec,
-        cache_key: str,
-        bindings: Bindings,
-        expand: frozenset[str] = frozenset(),
-    ) -> CodeIR | str:
-        key = (behavior_id, cache_key)
-        if key in codes:
-            return codes[key]
-        if key in failures:
-            return failures[key]
-        try:
-            code = analyze_repo(
-                req.repo_root,
-                behavior_id,
-                domain,
-                bindings,
-                inputs.contracts,
-                limits,
-                snapshot,
-                req.source_roots,
-                expand,
-            )
-        except Exception as e:  # noqa: BLE001 - 解析できないものは UNKNOWN にする
-            failures[key] = f"{type(e).__name__}: {e}"
-            return failures[key]
-        codes[key] = code
-        return code
-
-    def guarded(ctx: ObligationContext, check: Callable[[], list[Finding]]) -> list[Finding]:
-        try:
-            return check()
-        except Exception as e:  # noqa: BLE001 - 検査器の例外は UNKNOWN
-            return [ctx.unknown(f"検査器の例外で判定できない（{type(e).__name__}: {e}）")]
-
-    writes: dict[str, list[str]] = {}
-
-    def writers_of(attr: str) -> list[str]:
-        if attr not in writes:
-            writes[attr] = attribute_writes(req.repo_root, attr, req.source_roots)
-        return writes[attr]
-
-    for unit in inputs.spec_units:
-        findings = by_unit.setdefault(unit.name, [])
-        compiled = unit.compiled
-        if compiled is None:
-            ctx = ObligationContext(
-                f"spec:{unit.name}", f"spec:{unit.name}", "mandatory", "command_invocation"
-            )
-            findings.append(
-                ctx.unknown(
-                    f"承認済みの仕様 {unit.name}@{unit.revision} に変換結果（compiled）が無い",
-                    ["仕様を承認し直す"],
-                )
-            )
-            continue
-        levels.update(obligation_levels(compiled))
-        domain = check_domain(compiled, unit.domain)
-        implicit = _implicit_names(compiled, inputs.bindings, locator, index)
-        resolver = OperationResolver(inputs.bindings, implicit)
-        bindings = resolver.analysis_bindings()
-        expand = resolver.implicit_operations()
-        # 旧形式の解析（codes の初期値）と同じ domain・対応なら同じキーで再利用する
-        cache_key = content_hash(_canonical(domain.model_dump(mode="json")))
-        if implicit:
-            cache_key += "|" + content_hash(_canonical(dict(sorted(implicit.items()))))
-        stereotypes = {c.name: c.stereotype for c in compiled.classes}
-
-        def bound(
-            behavior_id: str, bindings: Bindings = bindings, domain: DomainSpec = domain
-        ) -> frozenset[str]:
-            b = bindings.behaviors[behavior_id]
-            return frozenset(v for v in b.variables if v in domain.variables)
-
-        for st in compiled.structure:
-            ctx = ObligationContext(st.id, st.id.split("#", 1)[0], st.level, "command_invocation")
-            findings.extend(
-                guarded(
-                    ctx,
-                    partial(
-                        check_structure,
-                        st,
-                        req.repo_root,
-                        req.source_roots,
-                        module=stereotypes.get(st.class_name) == "module",
-                        modules=inputs.bindings.modules,
-                    ),
-                )
-            )
-        for rel in compiled.relations:
-            ctx = ObligationContext(
-                rel.id, rel.id.split("#", 1)[0], rel.level, "command_invocation"
-            )
-            findings.extend(guarded(ctx, partial(relations.check, rel, stereotypes)))
-        for tr in compiled.traces:
-            behavior_id = resolver.behavior(tr.entry_operation)
-            ctx = ObligationContext(
-                tr.id, behavior_id or tr.id.split("#", 1)[0], tr.level, "command_invocation"
-            )
-            if behavior_id is None:
-                findings.append(
-                    ctx.unknown(
-                        f"入口の操作 {tr.entry_operation} に対応する振る舞いが無い（bindings.yaml"
-                        " の behaviors に同名のキーも、entrypoint の名前の一致も、名前の一致する"
-                        "コードの関数も無い）",
-                        ["bindings.yaml の behaviors に入口の操作名をキーにした対応を書く"],
-                    )
-                )
-                continue
-            code = code_for(behavior_id, domain, cache_key, bindings, expand)
-            if isinstance(code, str):
-                findings.append(ctx.unknown(f"振る舞い {behavior_id} を解析できない（{code}）"))
-                continue
-            findings.extend(
-                guarded(
-                    ctx,
-                    partial(
-                        check_trace,
-                        tr,
-                        code,
-                        config,
-                        domain=domain,
-                        resolve_operation=resolver.operation,
-                        known_operations=resolver.known_operations([code]),
-                        bound_variables=bound(behavior_id),
-                    ),
-                )
-            )
-        for sm in compiled.state_machines:
-            writers = 0
-            for behavior_id in sorted(bindings.behaviors):
-                ctx = ObligationContext(sm.id, behavior_id, sm.level, "memory_state")
-                if sm.attribute not in bound(behavior_id):
-                    # 状態の変数の対応が無い振る舞いは、その属性への代入をイベントにできない。
-                    # 同じ名前の属性に代入し得るなら、図に無い遷移を見逃さないよう UNKNOWN にする
-                    where = writers_of(sm.attribute.rsplit(".", 1)[-1])
-                    if where:
-                        findings.append(
-                            ctx.unknown(
-                                f"リポジトリに {sm.attribute} に当たり得る属性への代入があるが"
-                                f"（{', '.join(where[:5])}{' ほか' if len(where) > 5 else ''}）、"
-                                f"振る舞い {behavior_id} に状態の変数の対応が無い"
-                                "（その代入を検査できない）",
-                                [
-                                    f"bindings.yaml の behaviors.{behavior_id}.variables に"
-                                    f" {sm.attribute} の対応を書く"
-                                ],
-                            )
-                        )
-                    continue
-                code = code_for(behavior_id, domain, cache_key, bindings, expand)
-                if isinstance(code, str):
-                    findings.append(ctx.unknown(f"振る舞い {behavior_id} を解析できない（{code}）"))
-                    continue
-                result = guarded(
-                    ctx,
-                    partial(
-                        check_state_machine,
-                        sm,
-                        code,
-                        config,
-                        domain=domain,
-                        bound_variables=bound(behavior_id),
-                    ),
-                )
-                if _writes_attribute(code, sm.attribute):
-                    writers += 1
-                else:
-                    # 代入しない behavior の「成立」は遷移の判定にならない（空の主張）
-                    result = [f for f in result if f.verdict != "VERIFIED_IN_SCOPE"]
-                findings.extend(result)
-            if writers == 0:
-                ctx = ObligationContext(sm.id, sm.id, sm.level, "memory_state")
-                findings.append(
-                    ctx.unknown(
-                        f"図の遷移を行うコードが対応に無い（bindings のどの振る舞いの解析経路にも"
-                        f" {sm.attribute} への代入が無い）",
-                        ["状態を変える処理を bindings.yaml の behaviors に対応づける"],
-                    )
-                )
-    return by_unit, levels
-
-
-def _implicit_names(
-    compiled: CompiledSpec, bindings: Bindings, locator: SymbolLocator, index: RepoIndex
-) -> dict[str, str]:
-    """bindings に対応の無い図の操作・入口（`<Class>.<method>`）を、名前の一致でコードに写す。
-
-    `<Class>` をクラス図のステレオタイプに従って一意なクラス（`<<module>>` なら一意なモジュール）
-    として探し、そこに `<method>` が定義されていれば完全修飾名にする（名前の一致が既定）。
-    見つからない・一意でないものは写さない（その要素は UNKNOWN になる）。
-    """
-    stereotypes = {c.name: c.stereotype for c in compiled.classes}
-    base = OperationResolver(bindings)
-    names: set[str] = set()
-    for tr in compiled.traces:
-        if base.explicit_behavior(tr.entry_operation) is None:
-            names.add(tr.entry_operation)
-        for t in tr.automaton.transitions:
-            if (
-                isinstance(t.label, CallLabel)
-                and base.explicit_operation(t.label.operation) is None
-            ):
-                names.add(t.label.operation)
-    out: dict[str, str] = {}
-    for name in sorted(names):
-        owner, _, method = name.rpartition(".")
-        kind = stereotypes.get(owner)
-        if kind not in ("class", "module"):
-            continue
-        located = locator.locate(owner, module=kind == "module")
-        if located.qualname is None or located.problem is not None:
-            continue
-        symbol = f"{located.qualname}.{method}"
-        if index.is_function(symbol):
-            out[name] = symbol
-    return out
-
-
-def _writes_attribute(code: CodeIR, attribute: str) -> bool:
-    """解析経路のどこかに attribute への代入（write イベントか state_updates）があるか。"""
-    return any(
-        (e.kind == "write" and e.target == attribute) for path in code.paths for e in path.events
-    ) or any(su.target == attribute for path in code.paths for su in path.state_updates)
-
-
 def _lock_finding(req: CheckRequest, knowledge: ResolvedKnowledge, now: datetime) -> Finding:
     """PR の head の `.speclino/lock.json` の鮮度（S68、必須）。repo ID が無ければ UNKNOWN。"""
-    # knowledge_sync → knowledge_registry → check_pipeline の循環を避けて関数内で import する
-    from speclino.services import knowledge_sync
-
     if req.github_repo_id is None:
         return Finding(
             id=f"knowledge:{knowledge_sync.LOCK_REQUIREMENT_ID}",
@@ -1316,8 +1165,6 @@ def _fill_expected(
     規約の Finding は `<rule>:<path>` でも出るので、その接頭辞があれば出たとみなす。補った規約の
     ID は levels にルールの level を入れる（無いと mandatory 扱い）。
     """
-    from speclino.services.knowledge_sync import LOCK_REQUIREMENT_ID
-
     findings, expected = _fill_spec_expected(findings, inputs, by_unit)
     present = [f.requirement_id for f in findings.findings]
     missing_policy = [
@@ -1330,7 +1177,7 @@ def _fill_expected(
     for rid in missing_policy:
         levels[rid] = policy_result.rules_by_id[rid].level
     if not is_base:
-        expected.append(LOCK_REQUIREMENT_ID)
+        expected.append(knowledge_sync.LOCK_REQUIREMENT_ID)
     return findings, list(dict.fromkeys(expected))
 
 
@@ -1394,12 +1241,12 @@ def write_result(result: CheckResult, out_dir: Path) -> dict[str, Path]:
 # ---------------------------------------------------------------------- internals
 
 
-def _run_base(req: CheckRequest, run_id: str) -> tuple[CheckResult | None, str | None]:
+def _run_base(req: CheckRequest, run_id: str) -> _Base:
     """base スナップショットを head と同じ手順（run_check）で判定する。
 
     base は信頼済み（デフォルトブランチ）なので承認の付け替え・削除 Finding・回答による束縛は
     適用せず、base のファイルどおりに判定する（`bindings_patch` も引き継がない）。base 側が
-    判定できない（初回導入で仕様が無い等）ときは (None, 理由) を返し、呼び出し側は head の
+    判定できない（初回導入で仕様が無い等）ときは理由だけを返し、呼び出し側は head の
     判定を意味差分の「追加」として並べ、S41c の再利用判定も行わない。
     """
     assert req.base_root is not None
@@ -1419,9 +1266,9 @@ def _run_base(req: CheckRequest, run_id: str) -> tuple[CheckResult | None, str |
         trusted_sha=req.trusted_sha,
     )
     try:
-        return _run_check(base_req, is_base=True), None
+        return _Base(result=_run_check(base_req, is_base=True))
     except (CheckInputError, EngineInputError, ValidationError, ValueError, OSError) as e:
-        return None, f"{type(e).__name__}: {e}"
+        return _Base(error=f"{type(e).__name__}: {e}")
 
 
 def _inputs_hash(
@@ -1436,8 +1283,7 @@ def _inputs_hash(
         "bindings": bindings_hash,
         "contracts": contracts_hash or "",
     }
-    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return content_hash(canonical)
+    return content_hash(canonical_json(payload))
 
 
 def _analysis_record(
@@ -1461,23 +1307,22 @@ def _decide_reuse(
     behavior_id: str,
     digest: ReachabilityDigest,
     inputs_hash: str,
-    base_result: CheckResult | None,
-    base_error: str | None,
+    base: _Base,
 ) -> tuple[bool, str]:
     """S41c: base の Code IR を再利用してよいか（到達ハッシュと入力ハッシュの両方が一致するか）。
 
     `bindings_patch`（S32 の回答による束縛）は base 側には適用されないため、束縛が付いた run は
-    安全側に倒して再利用しない。`base_result` が None なのは、base 無し（`req.base_root is
-    None`）か base の解析自体が失敗した（理由は `base_error`）かのどちらか。
+    安全側に倒して再利用しない。`base.result` が None なのは、base 無し（`req.base_root is
+    None`）か base の解析自体が失敗した（理由は `base.error`）かのどちらか。
     """
     if req.bindings_patch:
         return False, "bindings_patch あり"
     if req.base_root is None:
         return False, "base 無し"
-    if base_result is None:
-        return False, f"base の解析が失敗: {base_error}" if base_error else "base の解析が失敗"
+    if base.result is None:
+        return False, f"base の解析が失敗: {base.error}" if base.error else "base の解析が失敗"
     base_analysis = next(
-        (a for a in base_result.manifest.analysis if a.behavior_id == behavior_id), None
+        (a for a in base.result.manifest.analysis if a.behavior_id == behavior_id), None
     )
     if base_analysis is None:
         return False, "base に無い behavior"
@@ -1486,60 +1331,6 @@ def _decide_reuse(
     if base_analysis.inputs_hash != inputs_hash:
         return False, "inputs ハッシュが base と不一致"
     return True, "reachable と inputs が base と一致"
-
-
-def _rebase_ref(ref: SourceRef | None, snapshot_id: str) -> SourceRef | None:
-    return ref.model_copy(update={"snapshot_id": snapshot_id}) if ref is not None else None
-
-
-def _rebase_refs[T: (StateUpdate, Event, UnknownCause)](
-    items: list[T], snapshot_id: str
-) -> list[T]:
-    """`source_ref` を1つ持つ IR 要素のリストの snapshot_id を揃える。
-
-    `Path.state_updates` / `Path.events` / `Path.unknown_causes` / `CodeIR.unknown_causes` で
-    共通の形をまとめる。
-    """
-    return [
-        item.model_copy(update={"source_ref": _rebase_ref(item.source_ref, snapshot_id)})
-        for item in items
-    ]
-
-
-def _rebase_path(path: CodePath, snapshot_id: str) -> CodePath:
-    return path.model_copy(
-        update={
-            "state_updates": _rebase_refs(path.state_updates, snapshot_id),
-            "events": _rebase_refs(path.events, snapshot_id),
-            "outcome": path.outcome.model_copy(
-                update={"source_ref": _rebase_ref(path.outcome.source_ref, snapshot_id)}
-            ),
-            "unknown_causes": _rebase_refs(path.unknown_causes, snapshot_id),
-            "source_refs": [
-                r.model_copy(update={"snapshot_id": snapshot_id}) for r in path.source_refs
-            ],
-        }
-    )
-
-
-def _rebase_snapshot(code: CodeIR, snapshot: SnapshotRef) -> CodeIR:
-    """S41c: 再利用する base の Code IR の snapshot を head のものに差し替える。
-
-    トップレベルの `snapshot` だけでなく、経路内の各 `source_ref.snapshot_id` も揃える。
-    揃えないと、findings の `code_refs` に base の snapshot_id（base_sha）が残ってしまい、
-    「再利用の有無で findings が変わらない」（同じ入力 → 同じ結果）という決定性が、
-    base_sha と head_sha が異なる通常のケースで壊れる。symbol / path / line 等の中身は変えない
-    （どのファイルのどこかという内容は base のまま。「どの run の結果として見せるか」という
-    識別子だけを揃える）。
-    """
-    sid = snapshot.snapshot_id
-    return code.model_copy(
-        update={
-            "snapshot": snapshot,
-            "paths": [_rebase_path(p, sid) for p in code.paths],
-            "unknown_causes": _rebase_refs(code.unknown_causes, sid),
-        }
-    )
 
 
 def _write_domain(result: CheckResult, out_dir: Path, written: dict[str, Path]) -> None:
@@ -1681,20 +1472,6 @@ def _load_exceptions(project_dir: Path) -> PolicyExceptions:
     if not exceptions_path.is_file():
         return PolicyExceptions(exceptions=[])
     return load_policy_exceptions(yaml.safe_load(exceptions_path.read_text(encoding="utf-8")) or {})
-
-
-def policy_package_hash(package: PolicyPackage) -> str:
-    """規約パッケージの内容だけから決定的なハッシュを作る（S42）。
-
-    `_run_policies` がチーム規約から `RunInputs.team_policy_hash` を作るのに使い、
-    `replay_service` は DB から解決した改訂に対して同じ関数を呼んで manifest の値と比較する。
-    対象リポジトリのスナップショットが無くても再現できることが目的なので、`package` 単体
-    （team / revision を含まない）から計算する。
-    """
-    canonical = json.dumps(
-        package.model_dump(mode="json"), sort_keys=True, ensure_ascii=False, separators=(",", ":")
-    )
-    return content_hash(canonical)
 
 
 @dataclass

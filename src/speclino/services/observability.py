@@ -52,7 +52,7 @@ from speclino.services.knowledge_sync import LOCK_REQUIREMENT_ID
 from speclino.services.profiles import display_names, member_views
 from speclino.services.project_overview import count_verdicts, policy_rule_id
 
-# 検査器（conformance/・services/check_pipeline.py）が UNKNOWN に付ける決まった言い回しの接頭辞。
+# 検査器（conformance/・services/uml_obligations.py）が UNKNOWN に付ける決まった言い回しの接頭辞。
 # Finding に理由の欄は無い（契約を変えない）ので、言い回しで分類する。判別できなければ other。
 # 言い回しは test_observability_reasons.py が検査器のソースと突き合わせて固定する。
 _UNBOUND = re.compile(

@@ -52,7 +52,7 @@ from speclino.domain.knowledge_view import ArtifactSummary
 from speclino.domain.spec_ir import SpecIR
 from speclino.domain.uml import ParseResult, SpecDiagnostic
 from speclino.services import bundle_signing
-from speclino.services.check_pipeline import policy_package_hash
+from speclino.services.content_hashes import policy_package_hash
 from speclino.services.policy_governance import DraftConflict, note_hash
 from speclino.services.workspaces import WorkspaceNotFound, record_denial
 from speclino.spec.loader import content_hash as _sha256
