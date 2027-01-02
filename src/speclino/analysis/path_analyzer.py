@@ -102,7 +102,6 @@ class Draft:
     unroll_used: int = 0  # S41b: この経路でここまでに消費した定数回ループの展開回数
     ended: str = "fallthrough"
     outcome: Outcome | None = None
-    return_value: Expr | None = None
 
     def fork(self, cond: Expr) -> Draft:
         return Draft(
@@ -1040,7 +1039,6 @@ class PathAnalyzer:
             self._unknown(d, "unmodeled_outcome", value.detail, fn, value.lineno)
             d.outcome = Outcome(kind="unresolved", source_ref=src)
             return
-        d.return_value = value
         d.outcome = Outcome(kind="return", value=value, source_ref=src)
 
     # ---------------------------------------------------------------- helpers

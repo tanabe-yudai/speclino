@@ -15,7 +15,6 @@ from speclino.domain.uml import (
     DiagramKind,
     RelationKind,
     SourceSpan,
-    SpecDiagnostic,
     StateTransition,
 )
 
@@ -145,9 +144,3 @@ class DiagramResult:
     states: list[str] = field(default_factory=list)
     initial: str | None = None
     state_transitions: list[StateTransition] = field(default_factory=list)
-
-
-@dataclass
-class DiagramOutcome:
-    result: DiagramResult | None
-    diagnostics: list[SpecDiagnostic]
