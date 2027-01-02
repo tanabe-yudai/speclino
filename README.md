@@ -13,7 +13,7 @@
 
 **チームがコーディングエージェントに渡す知識を 1 か所で管理し、守られていることをゲートで保証する。**
 
-- ホスティング版（招待制）: https://speclino.dev
+- 作者によるホスティング版は 2026 年 12 月に公開を終えた。ソースコードは公開中で、CLI も、サーバと画面も、自分の環境で動かせる（[Get started](#get-started)）
 - ドキュメント: [docs/README.md](docs/README.md)
 
 ![SpecLino のアーキテクチャ](docs/diagrams/overview.png)
@@ -42,7 +42,7 @@ AI（Gemini + ADK）は仕様の**書き換えを提案**し、検査の後に**
 仕様を機械可読な形に**変換するのも、判定するのも決定的な処理だけ**で、AI の出力は判定経路に入らない
 （`spec/uml/`・`conformance/`・`analysis/` は LLM・外部 I/O を import できず、テストで強制している）。
 
-> 第5回 Agentic AI Hackathon with Google Cloud 提出作品。審査員向けの操作手順は [docs/submission/judge-guide.md](docs/submission/judge-guide.md)、提出情報は [docs/submission/](docs/submission/README.md)。
+> 第5回 Agentic AI Hackathon with Google Cloud 提出作品。審査のときの操作手順（記録）は [docs/submission/judge-guide.md](docs/submission/judge-guide.md)、提出情報は [docs/submission/](docs/submission/README.md)。
 
 ## 何を保証するか
 
@@ -60,11 +60,6 @@ AI（Gemini + ADK）は仕様の**書き換えを提案**し、検査の後に**
 偽の VERIFIED_IN_SCOPE を出さない。詳しくは [docs/concepts.md](docs/concepts.md)。
 
 ## Get started
-
-### ホスティング版を使う
-
-[https://speclino.dev](https://speclino.dev)（招待制）。
-ワークスペースに招待されたら、画面で知識を書いて承認し、GitHub App でリポジトリを接続する。
 
 ### CLI だけで 1 件検査する（DB なし）
 
@@ -138,5 +133,5 @@ make diagrams        # docs/diagrams/*.mmd から png・svg
 
 ## ライセンス
 
-AGPL-3.0-or-later。全文は [LICENSE.md](LICENSE.md)。作者もホスティング版（招待制）を提供している。
+AGPL-3.0-or-later。全文は [LICENSE.md](LICENSE.md)。
 改変版をネットワーク越しに利用者へ提供する場合は、その改変版のソースを公開する義務がある。

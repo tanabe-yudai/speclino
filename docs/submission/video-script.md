@@ -1,6 +1,6 @@
 # デモ動画の台本（2 分 54 秒）
 
-動画: https://youtu.be/Ng_zdjhMiyg
+動画: https://youtu.be/Ng_zdjhMiyg （映っている本番のサービスは 2026 年 12 月に公開を終了）
 
 対象: 第5回 Agentic AI Hackathon with Google Cloud の審査員。伝えること:
 「チームがエージェントに渡す知識を SpecLino で管理し、各自のエージェントに配り、エージェントが書いたものも人の承認とゲートで守られる」。

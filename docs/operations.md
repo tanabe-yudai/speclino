@@ -35,7 +35,7 @@ GitHub App のゲートでも同じ考え方で、規約を `level: advisory`（
 `.speclino/exceptions.yaml`（全項目必須、期限切れは無効）で、免除された違反は適合に書き換えず「通過（免除中あり）」として別記する。
 
 このリポジトリ自身が [.github/workflows/ci.yml](../.github/workflows/ci.yml) で必須運用している（**自己検証**）。
-CLI 側を残しているのは、**GCP を畳んだ後でも / clone した人の手元でも自己検証が回る**ことと、
+CLI 側を残しているのは、**サーバーが無くても（作者の本番環境は 2026 年 12 月に公開を終えた）、clone した人の手元でも自己検証が回る**ことと、
 **LLM を一切使わずに違反を検出できる**ことを示すため。GitHub App を作って実 PR に接続する手順は
 [guides/github-app-setup.md](guides/github-app-setup.md)、GCP への初回デプロイは [guides/deploy-runbook.md](guides/deploy-runbook.md)。
 

@@ -285,10 +285,10 @@ SpecLino 自身も、SpecLino で開発しています。製品の仕様 8 本�
   uv run speclino check --repo . --project examples/orders --head WORKTREE --out build/review
   ```
 
-- **サービス**: https://speclino-web-6h5m3svkja-an.a.run.app は招待制で提供しています（2026 年 12 月に公開を終了しました）
+- **サービス**: https://speclino-web-6h5m3svkja-an.a.run.app は招待制で提供していましたが、2026 年 12 月に公開を終了しました
 
 第5回 Agentic AI Hackathon with Google Cloud の審査では、テストアカウントで自分のワークスペースを作り、
-ここに書いた流れを試していただけます（手順は [judge-guide.md](https://github.com/tanabe-yudai/speclino/blob/main/docs/submission/judge-guide.md)）。
+ここに書いた流れを試せるようにしていました（手順は [judge-guide.md](https://github.com/tanabe-yudai/speclino/blob/main/docs/submission/judge-guide.md)）。
 
 ## 今後
 

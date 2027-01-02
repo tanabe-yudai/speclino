@@ -1,19 +1,24 @@
 # ハッカソン提出
 
+> **審査のときの記録です。** SpecLino のサービス（speclino.dev）は 2026 年 12 月に公開を終えたため、ログインも、画面や MCP の利用も、
+> 今はできません。GitHub のデモ PR、動画、手元の CLI での再現（[judge-guide.md](judge-guide.md) の付録 A）は今も使えます。
+
 第5回 Agentic AI Hackathon with Google Cloud の提出情報。**審査員向けの操作手順は [judge-guide.md](judge-guide.md)**（本番の画面と GitHub のデモ PR）。手元で DB から作り直す通し手順は [../demo-knowledge-registry.md](../demo-knowledge-registry.md)。
 
 ## 提出情報
 
 | 項目 | 内容 |
 | --- | --- |
-| デモ URL | https://speclino.dev |
-| テストアカウント | 提出フォームにだけ記載（メール / パスワード。ソーシャルログイン不要）。リポジトリには置かない |
-| デモ PR（12/1 まで open） | [#1](https://github.com/tanabe-yudai/speclino/pull/1) デモ1: テストは緑でもゲートの図に違反（反例つき）／[#2](https://github.com/tanabe-yudai/speclino/pull/2) デモ2: 仕様の写しを消しても lock の照合で止まる／[#3](https://github.com/tanabe-yudai/speclino/pull/3) デモ3: 解析できないループは UNKNOWN でゲート失敗 |
+| デモ URL | https://speclino.dev （公開終了） |
+| テストアカウント（使えない） | 提出フォームにだけ記載（メール / パスワード。ソーシャルログイン不要）。リポジトリには置かない |
+| デモ PR | [#1](https://github.com/tanabe-yudai/speclino/pull/1) デモ1: テストは緑でもゲートの図に違反（反例つき）／[#2](https://github.com/tanabe-yudai/speclino/pull/2) デモ2: 仕様の写しを消しても lock の照合で止まる／[#3](https://github.com/tanabe-yudai/speclino/pull/3) デモ3: 解析できないループは UNKNOWN でゲート失敗 |
 | デモ動画 | https://youtu.be/Ng_zdjhMiyg （台本は [video-script.md](video-script.md)） |
 | Zenn 記事 | TODO（提出前に記載）。下書きは [zenn-draft.md](zenn-draft.md) |
 | 提出フォームの回答 | [form.md](form.md) |
 
-## 12/1 までデプロイを維持する予算計画
+## 審査期間（12/1 まで）の予算計画
+
+当時の計画の記録。
 
 費用の大きい順に、構成と上限を Terraform（`infra/envs/prod/`）とアプリの設定で固定している。
 単価は 2026-10-13 に公式の料金ページ（[Cloud Run](https://cloud.google.com/run/pricing)・
@@ -40,5 +45,5 @@ Cloud SQL の単価は公式ページの静的な表で確かめられなかっ�
 - **超えそうなとき**: (1) `SPECLINO_AGENT_ENABLED` / `SPECLINO_LLM_POLICIES_ENABLED` / `SPECLINO_SPEC_BOT_ENABLED` を false にする
   （LLM 支援の規約は UNKNOWN になり、ゲートは安全側に倒れる）、(2) 日次の上限を下げる、(3) web の min-instances を 0 に戻す
   （月 $13 減る代わりに、起動待ちが 12〜21 秒に戻る）。判定と画面は LLM 無しでも動く
-- 12/1 以降に畳むときは [guides/deploy-runbook.md](../guides/deploy-runbook.md) の手順で Cloud SQL を先に止める。
+- 畳むときは [guides/deploy-runbook.md](../guides/deploy-runbook.md) の手順で Cloud SQL を先に止める。
   CLI の自己検証は GCP が無くても回る
